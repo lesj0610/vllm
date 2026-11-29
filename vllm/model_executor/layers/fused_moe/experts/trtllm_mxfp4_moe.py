@@ -121,14 +121,13 @@ class TrtLlmMxfp4ExpertsBase:
 
     @staticmethod
     def _supports_current_device() -> bool:
-        """Supports SM100 and, on FlashInfer's records kernels, SM80 to SM89;
-        SM90 keeps its own MXFP4 MoE kernels (flashinfer_cutlass)."""
+        """Supports SM100 and, on FlashInfer's records kernels, SM80 to SM90."""
         p = current_platform
         return (
             p.is_cuda()
             and (
                 p.is_device_capability_family(100)
-                or (p.has_device_capability(80) and not p.has_device_capability(90))
+                or (p.has_device_capability(80) and not p.has_device_capability(100))
             )
             and has_flashinfer()
         )

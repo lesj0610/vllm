@@ -425,15 +425,15 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     )
 
 
-def _opt_in_trtllm_below_sm100(
-    backends: list[Mxfp4MoeBackend],
-) -> list[Mxfp4MoeBackend]:
-    """Below SM100 FlashInfer runs the TRT-LLM MXFP4 MoE on software kernels
-    (records): opt in with moe_backend rather than taking them over the native
-    backends."""
-    if current_platform.has_device_capability(100):
-        return backends
-    return [b for b in backends if b not in TRTLLM_BACKENDS]
+def _runs_on_records(backend: Mxfp4MoeBackend) -> bool:
+    """Whether FlashInfer runs the backend on records (software kernels): below
+    SM100, but for SM90's CUTLASS W4A16, which keeps its native kernels."""
+    p = current_platform
+    if p.has_device_capability(100):
+        return False
+    if backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16:
+        return not p.has_device_capability(90)
+    return backend in (*TRTLLM_BACKENDS, Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8)
 
 
 def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
@@ -473,7 +473,14 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
             _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.BATCHED_MARLIN) + 1,
             Mxfp4MoeBackend.TRITON,
         )
-    return _opt_in_trtllm_below_sm100(prioritize_humming(_AVAILABLE_BACKENDS))
+    elif current_platform.is_cuda() and current_platform.is_device_capability(90):
+        # SM90 runs the FlashInfer TRT-LLM backends on records (software
+        # kernels): TRITON, which gpt-oss is served on, stays ahead of them.
+        for backend in TRTLLM_BACKENDS:
+            _AVAILABLE_BACKENDS.remove(backend)
+        i = _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.TRITON) + 1
+        _AVAILABLE_BACKENDS[i:i] = TRTLLM_BACKENDS
+    return prioritize_humming(_AVAILABLE_BACKENDS)
 
 
 def _get_priority_backends() -> list[Mxfp4MoeBackend]:
@@ -500,7 +507,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.BATCHED_MARLIN,
         Mxfp4MoeBackend.HUMMING,
     ]
-    return _opt_in_trtllm_below_sm100(prioritize_humming(_AVAILABLE_BACKENDS))
+    return prioritize_humming(_AVAILABLE_BACKENDS)
 
 
 def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
@@ -909,14 +916,13 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
             hidden_size = round_up(hidden_size, 128)
         else:
             hidden_size = round_up(hidden_size, 256)
+    elif _runs_on_records(backend):
+        # Records (gated activations only) take what they need unpadded.
+        intermediate_size = round_up(intermediate_size, 64)
+        hidden_size = round_up(hidden_size, 32)
     elif backend in TRTLLM_BACKENDS:
-        if current_platform.has_device_capability(100):
-            intermediate_size = round_up(intermediate_size, 128)
-            hidden_size = round_up(hidden_size, 256)
-        else:
-            # Records (gated activations only) take what they need unpadded.
-            intermediate_size = round_up(intermediate_size, 64)
-            hidden_size = round_up(hidden_size, 32)
+        intermediate_size = round_up(intermediate_size, 128)
+        hidden_size = round_up(hidden_size, 256)
     elif backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
@@ -975,7 +981,8 @@ def _interleave_gate_up_rows(t: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _trtllm_mxfp4_records(
+def _mxfp4_records(
+    backend: Mxfp4MoeBackend,
     layer: torch.nn.Module,
     w13: torch.Tensor,
     w13_scale: torch.Tensor,
@@ -991,15 +998,16 @@ def _trtllm_mxfp4_records(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    """Below SM100 FlashInfer runs the TRT-LLM MXFP4 MoE on records of the
-    checkpoint weights (w13 rows and bias: up, then gate), which it takes in the
-    weight-scale slots; the weight slots, which it does not read, get views of
-    them. Their per-expert global scales go to the layer for the GEMM scalars
-    (make_mxfp4_moe_quant_config)."""
+    """FlashInfer's records (_runs_on_records) of the checkpoint weights (w13
+    rows and bias: up, then gate), which it takes in the weight-scale slots.
+    The weight slots get views of them for TRT-LLM, which reads none, and keep
+    the weights for CUTLASS, which reads their shapes (FlashInferExperts
+    releases them). Their per-expert global scales go to the layer for the
+    GEMM scalars (make_mxfp4_moe_quant_config)."""
     from flashinfer.fused_moe import prepare_records_mxfp4_weights
 
     num_experts, rows, half_hidden = w13.shape
-    # Gated (the default activation): the TRT-LLM MXFP4 experts run no other.
+    # Gated (the default activation), as the w13 conversions assume.
     records = prepare_records_mxfp4_weights(
         w13,
         w13_scale,
@@ -1012,9 +1020,11 @@ def _trtllm_mxfp4_records(
     replace_parameter(layer, "w13_weight_scale_2", records["w1_global_scale"])
     replace_parameter(layer, "w2_weight_scale_2", records["w2_global_scale"])
     r1, r2 = records["w1"], records["w2"]
+    if backend in TRTLLM_BACKENDS:
+        w13, w2 = r1.unsqueeze(1), r2.unsqueeze(1)
     return (
-        r1.unsqueeze(1),
-        r2.unsqueeze(1),
+        w13,
+        w2,
         r1,
         r2,
         None if w13_bias is None else w13_bias.float(),
@@ -1103,22 +1113,24 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
 
-    elif mxfp4_backend in TRTLLM_BACKENDS:
-        if not current_platform.has_device_capability(100):
-            # w13 rows alternate gate (even) and up (odd): up, then gate.
-            def up_gate(t: torch.Tensor) -> torch.Tensor:
-                return torch.cat([t[:, 1::2], t[:, ::2]], dim=1)
+    elif _runs_on_records(mxfp4_backend):
+        # w13 rows alternate gate (even) and up (odd): up, then gate.
+        def up_gate(t: torch.Tensor) -> torch.Tensor:
+            return torch.cat([t[:, 1::2], t[:, ::2]], dim=1)
 
-            assert w13_bias is not None and w2_bias is not None
-            return _trtllm_mxfp4_records(
-                layer,
-                up_gate(w13_weight.data),
-                up_gate(w13_weight_scale.data),
-                w2_weight.data,
-                w2_weight_scale.data,
-                up_gate(w13_bias.data),
-                w2_bias.data,
-            )
+        assert w13_bias is not None and w2_bias is not None
+        return _mxfp4_records(
+            mxfp4_backend,
+            layer,
+            up_gate(w13_weight.data),
+            up_gate(w13_weight_scale.data),
+            w2_weight.data,
+            w2_weight_scale.data,
+            up_gate(w13_bias.data),
+            w2_bias.data,
+        )
+
+    elif mxfp4_backend in TRTLLM_BACKENDS:
         assert _cache_permute_indices is not None
         from flashinfer.fp4_quantization import nvfp4_block_scale_interleave
         from flashinfer.fused_moe.core import get_w2_permute_indices_with_cache
@@ -1779,21 +1791,23 @@ def convert_weight_to_mxfp4_moe_kernel_format(
 
     sf_block_size = 32  # mxfp4 block size
 
-    if mxfp4_backend in TRTLLM_BACKENDS:
-        if not current_platform.has_device_capability(100):
-            # w13 rows are gate (w1), then up (w3): up, then gate.
-            def up_gate(t: torch.Tensor) -> torch.Tensor:
-                return t.data.roll(intermediate_size, 1)
+    if _runs_on_records(mxfp4_backend):
+        # w13 rows are gate (w1), then up (w3): up, then gate.
+        def up_gate(t: torch.Tensor) -> torch.Tensor:
+            return t.data.roll(intermediate_size, 1)
 
-            return _trtllm_mxfp4_records(
-                layer,
-                up_gate(w13_weight),
-                up_gate(w13_weight_scale),
-                w2_weight.data,
-                w2_weight_scale.data,
-                None if w13_bias is None else up_gate(w13_bias),
-                None if w2_bias is None else w2_bias.data,
-            )
+        return _mxfp4_records(
+            mxfp4_backend,
+            layer,
+            up_gate(w13_weight),
+            up_gate(w13_weight_scale),
+            w2_weight.data,
+            w2_weight_scale.data,
+            None if w13_bias is None else up_gate(w13_bias),
+            None if w2_bias is None else w2_bias.data,
+        )
+
+    if mxfp4_backend in TRTLLM_BACKENDS:
         assert _cache_permute_indices is not None
         from flashinfer.fp4_quantization import nvfp4_block_scale_interleave
         from flashinfer.fused_moe.core import get_w2_permute_indices_with_cache
@@ -2226,12 +2240,9 @@ def make_mxfp4_moe_quant_config(
     layer: "RoutedExperts | None" = None,
 ) -> FusedMoEQuantConfig | None:
     """Create a FusedMoEQuantConfig for the given MXFP4 backend."""
-    # Below SM100 the TRT-LLM backends run on records (_trtllm_mxfp4_records),
-    # which leave the hidden size unpadded and their global scales on the layer.
-    records = (
-        mxfp4_backend in TRTLLM_BACKENDS
-        and not current_platform.has_device_capability(100)
-    )
+    # Records (_mxfp4_records) leave the hidden size unpadded and their global
+    # scales on the layer.
+    records = _runs_on_records(mxfp4_backend)
     g1_alphas = getattr(layer, "w13_weight_scale_2", None) if records else None
     g2_alphas = getattr(layer, "w2_weight_scale_2", None) if records else None
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
@@ -2291,6 +2302,8 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
             is_scale_swizzled=True,
+            g1_alphas=g1_alphas,
+            g2_alphas=g2_alphas,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         # W4A8: MXFP4 weights + static FP8 activations

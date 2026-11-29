@@ -72,16 +72,18 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         "fake_input_scale",
     )
 
-    # Weight-shaped meta tensors, once NVFP4 records hold the weights.
+    # Weight-shaped meta tensors, once FP4 records hold the weights.
     _weight_shapes: tuple[torch.Tensor, torch.Tensor] | None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.quant_config.use_nvfp4_w4a4:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
-        # Below SM100 the NVFP4 records hold the weights too.
-        if self.weight_quant_dtype == "nvfp4" and not (
-            current_platform.has_device_capability(100)
+        # Below SM100 the FP4 records hold the weights too (MXFP4's, with their
+        # global scales as the alphas, are all but SM90's W4A16).
+        if not current_platform.has_device_capability(100) and (
+            self.weight_quant_dtype == "nvfp4"
+            or (self.weight_quant_dtype == "mxfp4" and self.g1_alphas is not None)
         ):
             self._weight_shapes = release_nvfp4_records_weights(layer)
 
@@ -151,11 +153,12 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        # NVFP4 W4A16 is verified with BF16 only.
-        if (weight_key, activation_key) == (kNvfp4Static, None) and (
-            moe_config.in_dtype != torch.bfloat16
-        ):
-            return False, f"NVFP4 W4A16 does not support {moe_config.in_dtype}"
+        # FP4 W4A16 is verified with BF16 only (MXFP4's apply asserts it).
+        if (weight_key, activation_key) in [
+            (kNvfp4Static, None),
+            (kMxfp4Static, None),
+        ] and (moe_config.in_dtype != torch.bfloat16):
+            return False, f"FP4 W4A16 does not support {moe_config.in_dtype}"
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -193,21 +196,18 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 ]
                 and p.has_device_capability(90)
             )
-            # fp8 block-scale, wmxfp4a16 on 9.0
+            # fp8 block-scale on 9.0
             or (
-                scheme
-                in [
-                    (kMxfp4Static, None),
-                    (kFp8Static128BlockSym, kFp8Dynamic128Sym),
-                ]
+                scheme == (kFp8Static128BlockSym, kFp8Dynamic128Sym)
                 and p.is_device_capability(90)
             )
-            # nvfp4 on 8.0+ (software kernels below 10.0), wmxfp4amxfp8 on 10.0+
-            or scheme == (kNvfp4Static, kNvfp4Dynamic)
-            # nvfp4 w4a16 below 10.0
-            or (scheme == (kNvfp4Static, None) and not p.has_device_capability(100))
+            # nvfp4 and wmxfp4amxfp8 on 8.0+ (software kernels below 10.0)
+            or scheme in [(kNvfp4Static, kNvfp4Dynamic), (kMxfp4Static, kMxfp8Dynamic)]
+            # nvfp4 and wmxfp4 w4a16 below 10.0 (software kernels but wmxfp4a16
+            # on 9.0)
             or (
-                scheme == (kMxfp4Static, kMxfp8Dynamic) and p.has_device_capability(100)
+                scheme in [(kNvfp4Static, None), (kMxfp4Static, None)]
+                and not p.has_device_capability(100)
             )
         )
 
@@ -416,6 +416,15 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 ]
                 a1q_scale = None
                 use_w4_group_scaling = True
+            if self.g1_alphas is not None:
+                # Records (below SM100 but SM90's W4A16): the global scales are
+                # the alphas.
+                quant_scales = [
+                    self.w1_scale,
+                    self.g1_alphas,
+                    self.w2_scale,
+                    self.g2_alphas,
+                ]
 
         elif self.use_deepseek_fp8_block_scale:
             # FP8 block-scale path: provide block-scale weights, omit a1q_scale

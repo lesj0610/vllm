@@ -288,12 +288,6 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.EMULATION,
     ]
     AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
-    if not current_platform.has_device_capability(100):
-        # Below SM100 FlashInfer runs NVFP4 MoE on software kernels: opt in
-        # with moe_backend rather than taking them over the native backends.
-        AVAILABLE_BACKENDS = [
-            b for b in AVAILABLE_BACKENDS if b not in FLASHINFER_NVFP4_MOE_BACKENDS
-        ]
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.B12X,
