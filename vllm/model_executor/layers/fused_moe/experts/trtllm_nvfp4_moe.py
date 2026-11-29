@@ -38,7 +38,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    has_flashinfer_nvfp4_records_moe,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 logger = init_logger(__name__)
 
@@ -253,6 +256,7 @@ class TrtLlmNvFp4ExpertsBase:
             and p.has_device_capability(80)
             and not p.has_device_capability(110)
             and has_flashinfer_trtllm_fused_moe()
+            and (p.has_device_capability(100) or has_flashinfer_nvfp4_records_moe())
         )
 
     @staticmethod

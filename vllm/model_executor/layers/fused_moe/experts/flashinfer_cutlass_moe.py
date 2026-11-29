@@ -33,6 +33,8 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cutlass_fused_moe,
     has_flashinfer_cutlass_fused_moe,
+    has_flashinfer_mxfp4_records_moe,
+    has_flashinfer_nvfp4_records_moe,
 )
 
 logger = init_logger(__name__)
@@ -185,6 +187,15 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
     ) -> bool:
         p = current_platform
         scheme = (weight_key, activation_key)
+        if not p.has_device_capability(100):
+            # FlashInfer runs the FP4 MoE below SM100 on records, which its
+            # install must provide (but for SM90's native MXFP4 W4A16).
+            if scheme in [(kNvfp4Static, kNvfp4Dynamic), (kNvfp4Static, None)]:
+                return has_flashinfer_nvfp4_records_moe()
+            if scheme == (kMxfp4Static, kMxfp8Dynamic) or (
+                scheme == (kMxfp4Static, None) and not p.has_device_capability(90)
+            ):
+                return has_flashinfer_mxfp4_records_moe()
         # The following are supported by FlashInferExperts:
         return (
             # unquantized and fp8 static per-tensor on 9.0+

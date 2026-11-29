@@ -1464,8 +1464,8 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     reason="FlashInfer runs MXFP4 MoE on records from SM80 to SM90",
 )
 def test_flashinfer_mxfp4_records(monkeypatch, workspace_init, moe_backend, mxfp8):
-    """A gpt-oss MXFP4 layer on FlashInfer's records, which only an explicit
-    moe_backend selects."""
+    """A gpt-oss MXFP4 layer on FlashInfer's records, pinned by an explicit
+    moe_backend."""
     import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import RoutingMethodType

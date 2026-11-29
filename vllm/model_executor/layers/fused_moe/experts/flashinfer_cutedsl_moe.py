@@ -36,6 +36,7 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_nvfp4,
     has_flashinfer_cutedsl_moe_nvfp4,
+    has_flashinfer_nvfp4_records_moe,
 )
 
 logger = init_logger(__name__)
@@ -220,7 +221,10 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         p = current_platform
         return (
             p.is_cuda()
-            and (p.is_device_capability_family(100) or _below_sm100())
+            and (
+                p.is_device_capability_family(100)
+                or (_below_sm100() and has_flashinfer_nvfp4_records_moe())
+            )
             and has_flashinfer_cutedsl_moe_nvfp4()
         )
 

@@ -31,7 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_mxfp4_records_moe
 
 
 class TrtLlmMxfp4ExpertsBase:
@@ -127,7 +127,11 @@ class TrtLlmMxfp4ExpertsBase:
             p.is_cuda()
             and (
                 p.is_device_capability_family(100)
-                or (p.has_device_capability(80) and not p.has_device_capability(100))
+                or (
+                    p.has_device_capability(80)
+                    and not p.has_device_capability(100)
+                    and has_flashinfer_mxfp4_records_moe()
+                )
             )
             and has_flashinfer()
         )

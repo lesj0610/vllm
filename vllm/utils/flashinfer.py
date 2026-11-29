@@ -766,6 +766,31 @@ def has_flashinfer_cutlass_fused_moe() -> bool:
     return True
 
 
+def _has_flashinfer_records_moe(fmt: str, runners: tuple[str, ...]) -> bool:
+    if not has_flashinfer_moe():
+        return False
+    mod = _get_submodule("flashinfer.fused_moe")
+    return mod is not None and all(
+        hasattr(mod, name) for name in (f"prepare_records_{fmt}_weights", *runners)
+    )
+
+
+@functools.cache
+def has_flashinfer_nvfp4_records_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run NVFP4 MoE records, which
+    run the NVFP4 MoE below SM100."""
+    return _has_flashinfer_records_moe(
+        "nvfp4", ("RecordsNvfp4Runner", "RecordsNvfp4Bf16Runner")
+    )
+
+
+@functools.cache
+def has_flashinfer_mxfp4_records_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run MXFP4 MoE records, which
+    run the MXFP4 MoE below SM100 (but SM90's W4A16)."""
+    return _has_flashinfer_records_moe("mxfp4", ("RecordsMxfp4Runner",))
+
+
 @functools.cache
 def has_flashinfer_cutedsl_grouped_gemm_nt_masked() -> bool:
     """Return `True` if FlashInfer CUTLASS fused MoE is available."""
