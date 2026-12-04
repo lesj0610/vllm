@@ -21,8 +21,24 @@ def _has_cuda_hc() -> bool:
 _NATIVE_HC_COUNTS = frozenset({2, 4, 8})
 
 
-def _native_hc_streams(hc_count: int) -> bool:
-    return _has_cuda_hc() and hc_count in _NATIVE_HC_COUNTS
+# The native row kernels move kVec elements per access (csrc/qwen4_exp_hc.cu),
+# so a row, or a group of a grouped row, must be a multiple of it. Other
+# widths, such as a small test configuration, take the Triton kernels.
+_NATIVE_ROW_VEC = 8
+
+
+def _native_hc_rows(x: torch.Tensor, num_groups: int = 1) -> bool:
+    return (
+        _has_cuda_hc()
+        and x.is_cuda
+        and x.shape[1] % (num_groups * _NATIVE_ROW_VEC) == 0
+    )
+
+
+def _native_hc_streams(x: torch.Tensor, hc_count: int) -> bool:
+    # x is the (rows, hc_count * stream_width) tensor the kernel splits into
+    # streams, so each stream must also be a multiple of the vector width.
+    return hc_count in _NATIVE_HC_COUNTS and _native_hc_rows(x, hc_count)
 
 
 def _unit_injection(
@@ -90,7 +106,7 @@ def _grouped_gemma_rmsnorm_kernel(
 def grouped_gemma_rmsnorm(
     x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
 ) -> torch.Tensor:
-    if _has_cuda_hc() and x.is_cuda:
+    if _native_hc_rows(x, num_groups):
         y = x.new_empty(x.shape)
         torch.ops._C.qwen4_exp_grouped_gemma_rmsnorm(x, weight, eps, num_groups, y)
         return y
@@ -145,7 +161,7 @@ def _hc_silu_kernel(
 
 
 def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
-    if _has_cuda_hc() and x.is_cuda:
+    if _native_hc_rows(x):
         y = x.new_empty(x.shape)
         torch.ops._C.qwen4_exp_hc_silu(x, hc_count, y)
         return y
@@ -204,7 +220,7 @@ def _hc_gate_mix_kernel(
 
 
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
-    if _native_hc_streams(hc_count) and x.is_cuda:
+    if _native_hc_streams(gate, hc_count) and x.is_cuda:
         y = x.new_empty(gate.shape[0], gate.shape[1] // hc_count)
         torch.ops._C.qwen4_exp_hc_gate_mix(x, gate, hc_count, y)
         return y
@@ -477,7 +493,7 @@ def hc_combine(
     injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    if _native_hc_streams(hc_count) and residual.is_cuda:
+    if _native_hc_streams(residual, hc_count):
         out = residual.new_empty(residual.shape)
         torch.ops._C.qwen4_exp_hc_combine(
             residual,
@@ -601,7 +617,7 @@ def hc_combine_norm(
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if _native_hc_streams(hc_count) and residual.is_cuda:
+    if _native_hc_streams(residual, hc_count):
         out = residual.new_empty(residual.shape)
         y = residual.new_empty(residual.shape)
         torch.ops._C.qwen4_exp_hc_combine_norm(
