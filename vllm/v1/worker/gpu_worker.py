@@ -548,6 +548,13 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
+            # SM80 parts with unlocked SMs (>= 108) make cuBLAS pick GEMM
+            # splits from the raw SM count; target 108 instead.
+            props = torch.cuda.get_device_properties(self.device)
+            num_sms = props.multi_processor_count
+            if (props.major, props.minor) == (8, 0) and num_sms >= 108:
+                torch._C._set_sm_carveout_experimental(num_sms - 108)
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
             # Initialize the distributed environment BEFORE taking
