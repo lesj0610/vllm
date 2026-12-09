@@ -435,6 +435,13 @@ def _runs_on_records(backend: Mxfp4MoeBackend) -> bool:
     return backend in (*TRTLLM_BACKENDS, Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8)
 
 
+def releases_records_weights(backend: Mxfp4MoeBackend) -> bool:
+    """Whether the backend's experts release the checkpoint weights the records
+    hold too (`release_nvfp4_records_weights`), which direct reload cannot allow.
+    TRT-LLM's records are views of them instead (see `_mxfp4_records`)."""
+    return _runs_on_records(backend) and backend not in TRTLLM_BACKENDS
+
+
 def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
     """Available backends in priority order, BF16-act variant before
     activation-quantized variant within each vendor family."""

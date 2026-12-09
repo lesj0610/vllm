@@ -212,6 +212,7 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
 
 def _module_refusal(model: torch.nn.Module) -> str | None:
     """Why the model's modules cannot reload directly, if they cannot."""
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4, nvfp4
     from vllm.model_executor.layers.quantization.humming import (
         HummingLinearMethod,
         HummingMoEMethod,
@@ -238,6 +239,14 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
             # its post-load processing runs once per quant method (a guard on
             # the method, not the module): a reload would keep checkpoint bytes
             return f"humming ({name})"
+        nvfp4_backend = getattr(method, "nvfp4_backend", None)
+        mxfp4_backend = getattr(method, "mxfp4_backend", None)
+        if (nvfp4_backend is not None and nvfp4.runs_on_records(nvfp4_backend)) or (
+            mxfp4_backend is not None and mxfp4.releases_records_weights(mxfp4_backend)
+        ):
+            # the records are a second copy of the weights, which the experts
+            # release; a direct reload would keep their checkpoint storage
+            return f"FlashInfer records MoE ({name})"
     return None
 
 

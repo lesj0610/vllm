@@ -83,6 +83,17 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
 ]
 
 
+def runs_on_records(backend: NvFp4MoeBackend) -> bool:
+    """Whether FlashInfer runs the backend on records (software kernels): below
+    SM100. The records hold the weights too, so its experts release them
+    (`release_nvfp4_records_weights`), which direct reload cannot allow."""
+    return backend in (
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        NvFp4MoeBackend.FLASHINFER_CUTLASS,
+        NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+    ) and not current_platform.has_device_capability(100)
+
+
 def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
     # Checks whether `backend` supports quantizing with scaling factors
     # of all experts in Expert Parallel Mode when all experts are not
@@ -380,11 +391,7 @@ def convert_to_nvfp4_moe_kernel_format(
         num_experts = w13.shape[0]
         a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
         a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
-    if nvfp4_backend in (
-        NvFp4MoeBackend.FLASHINFER_TRTLLM,
-        NvFp4MoeBackend.FLASHINFER_CUTLASS,
-        NvFp4MoeBackend.FLASHINFER_CUTEDSL,
-    ) and not current_platform.has_device_capability(100):
+    if runs_on_records(nvfp4_backend):
         # Below SM100 FlashInfer runs these on records.
         assert a13_scale is not None and a2_scale is not None
         (
