@@ -20,14 +20,14 @@ from vllm.model_executor.kernels.linear import (
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.fp8 import (
+    CutlassFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8BlockLinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    CutlassFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFp8BlockScaledMMKernel,
 )
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.fused_moe import (
@@ -788,7 +788,8 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         self.quant_method = quant_method
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
         moe_spec = quantization_args.moe if quantization_args is not None else None
-        # The user's quantization_config.moe spec, if any.
+        # The user's quantization_config.moe spec, if any. It keeps whether the
+        # activation was set, which an explicit `activation: null` (W4A16) needs.
         self.moe_spec = moe_spec
         if weight_scale_encoding is not None and (
             weight_scale_encoding not in CSF_SCALE_ENCODINGS
@@ -811,6 +812,19 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
                 f"Unsupported ModelOpt NVFP4 quant_algo: {quant_method}. "
                 f"Supported: {' / '.join(supported)}."
             )
+
+    @property
+    def moe_activation_override(self) -> QuantKey | None:
+        """The FC1 input scheme named by quantization_config.moe, if any.
+
+        `ModelOptNvFp4FusedMoE` resolves the scheme from `moe_spec`; this
+        accessor is for callers that only check for an override or set one.
+        """
+        return self.moe_spec.activation if self.moe_spec is not None else None
+
+    @moe_activation_override.setter
+    def moe_activation_override(self, key: QuantKey | None) -> None:
+        self.moe_spec = None if key is None else QuantSpec(activation=key)
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt_fp4"
@@ -937,18 +951,6 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             weight_key=kNvfp4Static,
             activation_key=activation_key,
         )
-        # NONE: requantization source, which has no compute backend. Below
-        # SM100, FLASHINFER_CUTEDSL runs them too.
-        per_token_backends = {NvFp4MoeBackend.FLASHINFER_TRTLLM, NvFp4MoeBackend.NONE}
-        if not current_platform.is_device_capability_family(100):
-            per_token_backends.add(NvFp4MoeBackend.FLASHINFER_CUTEDSL)
-        if self.per_token_activation and self.nvfp4_backend not in per_token_backends:
-            raise ValueError(
-                "Per-token NVFP4 activation for pre-quantized weights "
-                "requires the FlashInfer TRTLLM MoE backend, or below SM100 "
-                "the FlashInfer CuTeDSL one."
-            )
-
         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
             self.nvfp4_backend
         )
@@ -3269,12 +3271,12 @@ class ModelOptLinearMethod(LinearMethodBase):
             w.dtype == FP4_DTYPE
             or (
                 w in (kFp8StaticTensorSym, kFp8StaticChannelSym)
-                and isinstance(self.kernel, CutlassFP8ScaledMMLinearKernel)
+                and isinstance(self.kernel, CutlassFp8LinearKernel)
                 and type(self.fmt) is FormatScheme
             )
             or (
                 w == kFp8Static128BlockSym
-                and isinstance(self.kernel, CutlassFp8BlockScaledMMKernel)
+                and isinstance(self.kernel, CutlassFp8BlockLinearKernel)
                 and type(self.fmt) is _Fp8PbWoPartialBlock
             )
             or (
