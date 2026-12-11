@@ -745,7 +745,7 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
     from vllm.models.qwen4_exp.nvidia.mtp import Qwen4ExpMultiTokenPredictor
 
     Qwen4ExpConfig(
-        architectures=["Qwen4MoeForConditionalGeneration"],
+        architectures=["Qwen4ExpForConditionalGeneration"],
         text_config={
             **_TINY_QSA_TEXT_CONFIG,
             "vocab_size": 128,
@@ -795,6 +795,15 @@ def nvfp4_owner(tmp_path, dist_init):
         pytest.skip("The QSA owner serves NVFP4 on SM100, SM103, SM107 or SM11x-12x")
     config, mtp = _make_nvfp4_mtp(tmp_path, False)
     return config, mtp.layers[0].self_attn
+
+
+@requires_qsa_kernels
+def test_qsa_nvfp4_kv_cache_is_not_architecture_gated(tmp_path, dist_init) -> None:
+    """The NVFP4 KV cache builds for any Qwen4Exp architecture name."""
+    config, mtp = _make_nvfp4_mtp(tmp_path, False)
+    target = config.speculative_config.target_model_config
+    assert target.architecture == "Qwen4ExpForConditionalGeneration"
+    assert mtp.layers[0].self_attn.kv_cache_dtype == "nvfp4"
 
 
 def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_owner):
