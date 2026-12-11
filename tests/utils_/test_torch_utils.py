@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import subprocess
+import sys
+import textwrap
+
 import numpy as np
 import pytest
 import torch
@@ -13,6 +18,7 @@ from vllm.utils.torch_utils import (
     current_stream,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
+    is_torch_equal_or_newer,
     set_default_torch_dtype,
     set_random_seed,
     set_torch_threads_for_runtime,
@@ -265,3 +271,49 @@ def test_set_random_seed_differs_per_data_parallel_index():
     assert draws(42, 1) == draws(42, 1)
     assert len({str(draws(42, i)) for i in range(4)}) == 4
     assert draws(42, 1) != draws(43, 1)
+
+
+# Fill the GPU but for 256 MiB, cache a freed 160 MiB block, then ask for
+# 200 MiB: cudaMalloc fails once and succeeds after the cache is released.
+_RECOVERED_OOM = textwrap.dedent("""
+    import sys
+    import torch
+    from vllm.utils.torch_utils import quiet_recoverable_cuda_oom_warnings
+
+    MiB = 1 << 20
+
+    def recovered_oom():
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info()
+        hold = torch.empty(free - 256 * MiB, dtype=torch.uint8, device="cuda")
+        cached = torch.empty(160 * MiB, dtype=torch.uint8, device="cuda")
+        del cached
+        torch.empty(200 * MiB, dtype=torch.uint8, device="cuda")
+        del hold
+
+    with quiet_recoverable_cuda_oom_warnings():
+        recovered_oom()
+    print("EXITED", file=sys.stderr, flush=True)
+    recovered_oom()
+""")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(
+    not is_torch_equal_or_newer("2.13.0.dev") or is_torch_equal_or_newer("2.15.0.dev"),
+    reason="only torch 2.13 and 2.14 warn on recoverable cudaMalloc failures",
+)
+def test_quiet_recoverable_cuda_oom_warnings() -> None:
+    env = {k: v for k, v in os.environ.items() if k != "TORCH_CPP_LOG_LEVEL"}
+    result = subprocess.run(
+        [sys.executable, "-c", _RECOVERED_OOM],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    inside, _, outside = result.stderr.partition("EXITED")
+    warning = "memory allocation failed with OOM"
+    assert warning not in inside
+    # The log level is restored once the block exits.
+    assert warning in outside
