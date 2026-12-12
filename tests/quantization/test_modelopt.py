@@ -1724,6 +1724,9 @@ def test_modelopt_nvfp4_moe_activation_override(quantization, per_token):
     "quant_method,activation,backend,error",
     [
         ("NVFP4", kNvfp4DynamicToken, "FLASHINFER_TRTLLM", None),
+        ("NVFP4", kNvfp4DynamicToken, "FLASHINFER_CUTEDSL", None),
+        ("NVFP4", None, "FLASHINFER_CUTLASS", None),
+        ("W4A16_NVFP4", None, "MARLIN", None),
         ("W4A16_NVFP4", kNvfp4DynamicToken, "FLASHINFER_TRTLLM", "W4A4 checkpoint"),
         (
             "NVFP4",
@@ -1755,8 +1758,7 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
         quant_method=quant_method,
         quantization_args=QuantizationConfigArgs(moe={"activation": activation}),
     )
-    if backend == "MARLIN":
-        assert error is not None
+    if backend == "MARLIN" and error is not None:
         # The selector, not the ModelOpt constructor, rejects this backend.
         moe = FusedMoEConfig(
             num_experts=4,
@@ -1788,7 +1790,8 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
             return_value=(NvFp4MoeBackend[backend], Mock()),
         ) as select_backend:
             method = ModelOptNvFp4FusedMoE(config, Mock())
-            assert method.per_token_activation
+            assert method.use_a16 == (activation is None)
+            assert method.per_token_activation == (activation == kNvfp4DynamicToken)
             assert select_backend.call_args.kwargs["activation_key"] == activation
 
 
