@@ -335,13 +335,19 @@ class AutoWeightsLoader:
             if param.dtype != weight_data.dtype:
                 # An exact widening -- an fp32 accumulator reading a bf16
                 # table, say -- keeps every stored value, so it is a debug
-                # line. Every other mismatch still warns.
+                # line. So is an fp32 checkpoint weight served in bf16, the
+                # cast the model dtype asks for (fork-only). Every other
+                # mismatch still warns.
                 exact_widening = weight_data.dtype in (
                     torch.float16,
                     torch.bfloat16,
                     torch.float32,
                 ) and param.dtype in (torch.float32, torch.float64)
-                (logger.debug if exact_widening else logger.warning)(
+                fp32_to_bf16 = (
+                    weight_data.dtype == torch.float32 and param.dtype == torch.bfloat16
+                )
+                quiet = exact_widening or fp32_to_bf16
+                (logger.debug if quiet else logger.warning)(
                     "Attempted to load weight %s with dtype %s into "
                     "parameter with dtype %s",
                     weight_qualname,
