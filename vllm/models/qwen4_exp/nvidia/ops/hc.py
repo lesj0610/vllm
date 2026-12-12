@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
+import functools
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -23,6 +24,60 @@ class GatedSharedMoEOutput:
 
 
 BlockOutput: TypeAlias = torch.Tensor | GatedSharedMoEOutput
+
+
+@functools.cache
+def _has_cuda_hc() -> bool:
+    return hasattr(torch.ops._C, "qwen4_exp_hc_silu")
+
+
+# The native stream-mixing kernels are specialized on the stream count, so they
+# only exist for these. The model configuration accepts any hc_count > 1, and
+# the Triton kernels below serve the rest.
+_NATIVE_HC_COUNTS = frozenset({2, 4, 8})
+
+
+# The native row kernels move kVec elements per access (csrc/qwen4_exp_hc.cu),
+# so a row, or a group of a grouped row, must be a multiple of it. Other
+# widths, such as a small test configuration, take the Triton kernels.
+_NATIVE_ROW_VEC = 8
+
+
+def _native_hc_rows(x: torch.Tensor, num_groups: int = 1) -> bool:
+    # The native kernels size a launch from the token count (vector width, one
+    # block or one warp per group), which changes the reduction order with the
+    # batch. Batch-invariant mode keeps the Triton kernels, whose order does not.
+    return (
+        _has_cuda_hc()
+        and not envs.VLLM_BATCH_INVARIANT
+        and x.is_cuda
+        and x.shape[1] % (num_groups * _NATIVE_ROW_VEC) == 0
+    )
+
+
+def _native_hc_streams(x: torch.Tensor, hc_count: int) -> bool:
+    # x is the (rows, hc_count * stream_width) tensor the kernel splits into
+    # streams, so each stream must also be a multiple of the vector width.
+    return hc_count in _NATIVE_HC_COUNTS and _native_hc_rows(x, hc_count)
+
+
+def _unit_injection(
+    injection_logits: torch.Tensor | None,
+    residual: torch.Tensor,
+    hc_count: int,
+) -> torch.Tensor:
+    """Stand in for a missing injection with the logits that mean unit weight.
+
+    The first hyper-connection layer has no previous injection, and the kernels
+    take the tensor unconditionally -- the op schema declares it non-optional,
+    so `None` reaches C++ as an undefined handle and the first stride query
+    on it fails. Both kernels gate on `2 * sigmoid(logit * inv_hc)`, which is
+    exactly 1 at a logit of zero, so zeros reproduce the unweighted add the
+    unfused path does. Exact in floating point, not an approximation.
+    """
+    if injection_logits is not None:
+        return injection_logits
+    return residual.new_zeros((residual.shape[0], hc_count))
 
 
 @triton.jit
@@ -71,6 +126,10 @@ def _grouped_gemma_rmsnorm_kernel(
 def grouped_gemma_rmsnorm(
     x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
 ) -> torch.Tensor:
+    if _native_hc_rows(x, num_groups):
+        y = x.new_empty(x.shape)
+        torch.ops._C.qwen4_exp_grouped_gemma_rmsnorm(x, weight, eps, num_groups, y)
+        return y
     N, DIM = x.shape
     assert x.stride(1) == 1, "grouped Gemma RMSNorm requires unit inner stride"
     assert weight.is_contiguous(), "grouped Gemma RMSNorm weight must be contiguous"
@@ -122,6 +181,10 @@ def _hc_silu_kernel(
 
 
 def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
+    if _native_hc_rows(x):
+        y = x.new_empty(x.shape)
+        torch.ops._C.qwen4_exp_hc_silu(x, hc_count, y)
+        return y
     num_tokens, DIM = x.shape
     assert x.stride(1) == 1
 
@@ -177,6 +240,10 @@ def _hc_gate_mix_kernel(
 
 
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+    if _native_hc_streams(gate, hc_count) and x.is_cuda:
+        y = x.new_empty(gate.shape[0], gate.shape[1] // hc_count)
+        torch.ops._C.qwen4_exp_hc_gate_mix(x, gate, hc_count, y)
+        return y
     N, DIM = gate.shape
     assert x.shape == gate.shape
     assert DIM % hc_count == 0
@@ -603,6 +670,19 @@ def hc_combine(
     hc_count: int,
 ) -> torch.Tensor:
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
+    # The native kernel takes one block-output tensor. A deferred shared expert
+    # is added inside the Triton kernel in FP32, so rounding it to BF16 first
+    # would change the result; that case stays on Triton.
+    if shared is None and _native_hc_streams(residual, hc_count):
+        out = residual.new_empty(residual.shape)
+        torch.ops._C.qwen4_exp_hc_combine(
+            residual,
+            block_output,
+            _unit_injection(injection_logits, residual, hc_count),
+            hc_count,
+            out,
+        )
+        return out
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
@@ -722,6 +802,21 @@ def hc_combine_norm(
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
+    # A deferred shared expert stays on Triton, as in hc_combine.
+    if shared is None and _native_hc_streams(residual, hc_count):
+        out = residual.new_empty(residual.shape)
+        y = residual.new_empty(residual.shape)
+        torch.ops._C.qwen4_exp_hc_combine_norm(
+            residual,
+            block_output,
+            _unit_injection(injection_logits, residual, hc_count),
+            norm_weight,
+            eps,
+            hc_count,
+            out,
+            y,
+        )
+        return out, y
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
