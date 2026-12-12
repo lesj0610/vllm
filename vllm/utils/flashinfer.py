@@ -693,6 +693,25 @@ def has_flashinfer_bf16_fp4() -> bool:
 
 
 @functools.cache
+def is_flashinfer_fp4_gemm_supported(
+    backend: str, compute_capability: int, weight_only: bool = False
+) -> bool:
+    """Return whether FlashInfer's NVFP4 GEMM (`mm_fp4`, or `mm_bf16_fp4` when
+    `weight_only`) reports `backend` for `compute_capability`."""
+    if not has_flashinfer():
+        return False
+    try:
+        mod = importlib.import_module("flashinfer.gemm")
+        gemm = getattr(mod, "mm_bf16_fp4" if weight_only else "mm_fp4", None)
+        backend_supported = getattr(gemm, "is_backend_supported", None)
+        if not callable(backend_supported):
+            return False
+        return bool(backend_supported(backend, compute_capability))
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+@functools.cache
 def has_flashinfer_recurrent_kda() -> bool:
     """Return whether FlashInfer recurrent KDA prefill is available."""
     if not has_flashinfer():
@@ -752,6 +771,31 @@ def has_flashinfer_cutlass_fused_moe() -> bool:
         if not mod or not hasattr(mod, attr_name):
             return False
     return True
+
+
+def _has_flashinfer_records_moe(fmt: str, runners: tuple[str, ...]) -> bool:
+    if not has_flashinfer_moe():
+        return False
+    mod = _get_submodule("flashinfer.fused_moe")
+    return mod is not None and all(
+        hasattr(mod, name) for name in (f"prepare_records_{fmt}_weights", *runners)
+    )
+
+
+@functools.cache
+def has_flashinfer_nvfp4_records_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run NVFP4 MoE records, which
+    run the NVFP4 MoE below SM100."""
+    return _has_flashinfer_records_moe(
+        "nvfp4", ("RecordsNvfp4Runner", "RecordsNvfp4Bf16Runner")
+    )
+
+
+@functools.cache
+def has_flashinfer_mxfp4_records_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run MXFP4 MoE records, which
+    run the MXFP4 MoE below SM100 (but SM90's W4A16)."""
+    return _has_flashinfer_records_moe("mxfp4", ("RecordsMxfp4Runner",))
 
 
 @functools.cache

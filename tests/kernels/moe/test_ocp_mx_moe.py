@@ -66,6 +66,14 @@ HOPPER_MXFP4_BF16_AVAILABLE = (
     and has_flashinfer()
 )
 
+# Below SM100 FlashInfer runs MXFP4 MoE on records (software kernels).
+FLASHINFER_MXFP4_RECORDS_AVAILABLE = (
+    current_platform.is_cuda()
+    and current_platform.has_device_capability(80)
+    and not current_platform.has_device_capability(100)
+    and has_flashinfer()
+)
+
 # ROCm platform and dependencies
 ROCM_AVAILABLE = current_platform.is_rocm()
 ROCM_TRITON_KERNELS_AVAILABLE = False
@@ -1435,6 +1443,11 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
         interleaved_scales.append(scale.clone())
         return scale
 
+    # The native layouts (test_flashinfer_mxfp4_records covers the records).
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4._runs_on_records",
+        lambda backend: False,
+    )
     monkeypatch.setattr("flashinfer.block_scale_interleave", record_scale_interleave)
     monkeypatch.setattr(
         "flashinfer.fused_moe.interleave_moe_weights_for_sm90_mixed_gemm",
@@ -1477,6 +1490,144 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     assert len(interleaved_scales) == 2
     torch.testing.assert_close(interleaved_scales[0], expected_w13_scale)
     torch.testing.assert_close(interleaved_scales[1], w2_scale)
+
+
+@pytest.mark.parametrize("moe_backend", ["flashinfer_trtllm", "flashinfer_cutlass"])
+@pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.skipif(
+    not FLASHINFER_MXFP4_RECORDS_AVAILABLE,
+    reason="FlashInfer runs MXFP4 MoE on records from SM80 to SM90",
+)
+def test_flashinfer_mxfp4_records(monkeypatch, workspace_init, moe_backend, mxfp8):
+    """A gpt-oss MXFP4 layer on FlashInfer's records, pinned by an explicit
+    moe_backend."""
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+    from vllm.model_executor.utils import replace_parameter
+
+    native = current_platform.has_device_capability(90) and not mxfp8
+    if moe_backend == "flashinfer_cutlass" and native:
+        pytest.skip("SM90 runs the CUTLASS W4A16 natively")
+    # gpt-oss sizes, which the records leave unpadded
+    num_experts, topk, size, num_tokens = 8, 4, 2880, 32
+    act_key = kMxfp8Dynamic if mxfp8 else None
+    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=size,
+        intermediate_size=size,
+        activation=MoEActivation.SWIGLUOAI,
+    )
+    moe_config.routing_method = RoutingMethodType.Renormalize
+    moe_config.moe_backend = moe_backend
+    backend, experts_cls = mxfp4_oracle.select_mxfp4_moe_backend(moe_config, act_key)
+    act = "MXFP8" if mxfp8 else "BF16"
+    assert backend.name == f"{moe_backend.upper()}_MXFP4_{act}"
+    assert mxfp4_oracle.mxfp4_round_up_hidden_size_and_intermediate_size(
+        backend, size, size
+    ) == (size, size)
+
+    torch.manual_seed(0)
+    w13, w2 = (
+        torch.randint(0, 256, (num_experts, rows, size // 2), dtype=torch.uint8)
+        for rows in (2 * size, size)
+    )
+    w13_scale, w2_scale = (
+        torch.randint(118, 123, (*w.shape[:-1], size // 32), dtype=torch.uint8)
+        for w in (w13, w2)
+    )
+    w13, w2, w13_scale, w2_scale = (t.cuda() for t in (w13, w2, w13_scale, w2_scale))
+    # w13 rows and bias interleave gate (even) and up (odd), as in gpt-oss
+    w13_bias = torch.randn(num_experts, 2 * size, device="cuda", dtype=torch.bfloat16)
+    w2_bias = torch.randn(num_experts, size, device="cuda", dtype=torch.bfloat16)
+    hidden_states = torch.randn(num_tokens, size, device="cuda", dtype=torch.bfloat16)
+    # BF16 values, as the TRT-LLM routing reads them
+    router_logits = (
+        torch.randn(num_tokens, num_experts, device="cuda").bfloat16().float()
+    )
+
+    w13_ref = mxfp4_dequantize(w13, w13_scale)
+    w2_ref = mxfp4_dequantize(w2, w2_scale)
+    ref = torch.cat(
+        [
+            reference_moe(
+                router_logits[i : i + 4],
+                topk,
+                num_experts,
+                hidden_states[i : i + 4].float(),
+                w13_ref,
+                w13_bias.float(),
+                w2_ref,
+                w2_bias.float(),
+                1.702,
+                1.0,
+                7.0,
+                "bf16",
+                use_interleaved_layout=True,
+            )
+            for i in range(0, num_tokens, 4)  # bounds the gathered weights
+        ]
+    )
+    del w13_ref, w2_ref
+
+    layer = torch.nn.Module()
+    converted = mxfp4_oracle.convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        backend, layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
+    )
+    for name, tensor in zip(
+        ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"),
+        converted,
+    ):
+        replace_parameter(layer, name, tensor)
+    quant_config = mxfp4_oracle.make_mxfp4_moe_quant_config(
+        backend,
+        w1_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        gemm1_alpha=1.702,
+        gemm1_beta=1.0,
+        swiglu_limit=7.0,
+        w1_bias=converted[4],
+        w2_bias=converted[5],
+        layer=layer,
+    )
+    kernel = mxfp4_oracle.make_mxfp4_moe_kernel(
+        quant_config, moe_config, experts_cls, backend
+    )
+    kernel.fused_experts.process_weights_after_loading(layer)
+    if moe_backend == "flashinfer_cutlass":  # the records hold the weights
+        assert layer.w13_weight.numel() == layer.w2_weight.numel() == 0
+
+    common = dict(
+        activation=MoEActivation.SWIGLUOAI,
+        global_num_experts=num_experts,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    if kernel.is_monolithic:
+        out = kernel.apply_monolithic(
+            hidden_states,
+            layer.w13_weight,
+            layer.w2_weight,
+            router_logits,
+            routing_sink=None,
+            **common,
+        )
+    else:
+        topk_logits, topk_ids = router_logits.topk(topk, dim=-1)
+        out = kernel.apply(
+            hidden_states=hidden_states,
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            topk_weights=topk_logits.softmax(dim=-1),
+            topk_ids=topk_ids.to(torch.int32),
+            **common,
+        )
+    check_accuracy(ref, out, atol=0, rtol=0.3, percent=0.8)
 
 
 def test_gpt_oss_quant_config_supplies_clamped_swiglu_params():
@@ -3039,6 +3190,28 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
         backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(moe_config, activation_key)
 
     assert backend.name == expected
+
+
+@pytest.mark.parametrize(
+    ("capability", "triton_first"), [(80, False), (90, True), (100, False)]
+)
+def test_gpt_oss_priority_triton_vs_flashinfer_trtllm(
+    monkeypatch: pytest.MonkeyPatch, capability: int, triton_first: bool
+):
+    """SM90 runs the FlashInfer TRT-LLM backends on records, so auto keeps TRITON
+    ahead of them there; elsewhere the order is unchanged."""
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    p = mxfp4_oracle.current_platform
+    monkeypatch.setattr(p, "is_cuda", lambda: True)
+    monkeypatch.setattr(p, "is_device_capability", lambda c: c == capability)
+    monkeypatch.setattr(p, "is_device_capability_family", lambda f: f == capability)
+    order = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    assert (
+        order.index(Mxfp4MoeBackend.TRITON)
+        < order.index(Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16)
+    ) is triton_first
 
 
 def _dsv4_moe_config(monkeypatch, default_vllm_config, has_hash_routing, backend):
