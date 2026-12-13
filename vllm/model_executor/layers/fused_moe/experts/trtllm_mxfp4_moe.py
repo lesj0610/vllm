@@ -31,7 +31,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_mxfp4_records_moe
+from vllm.utils.flashinfer import (
+    has_flashinfer,
+    has_flashinfer_fp4_moe_sm90,
+    has_flashinfer_mxfp4_records_moe,
+)
 
 
 class TrtLlmMxfp4ExpertsBase:
@@ -255,15 +259,17 @@ class TrtLlmMxfp4ExpertsBase:
 
     @staticmethod
     def _supports_current_device() -> bool:
-        """Supports SM100 and, on FlashInfer's records kernels, SM80 to SM90."""
+        """Supports SM100, SM90 on FlashInfer's wgmma kernels (SM100's weights) and, on
+        its records kernels, SM80 to SM89."""
         p = current_platform
         return (
             p.is_cuda()
             and (
                 p.is_device_capability_family(100)
+                or (p.is_device_capability(90) and has_flashinfer_fp4_moe_sm90())
                 or (
                     p.has_device_capability(80)
-                    and not p.has_device_capability(100)
+                    and not p.has_device_capability(90)
                     and has_flashinfer_mxfp4_records_moe()
                 )
             )
@@ -275,10 +281,13 @@ class TrtLlmMxfp4ExpertsBase:
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return True
+        # SM90's wgmma kernels run SwiGLU only.
+        return not current_platform.is_device_capability(90)
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
+        if current_platform.is_device_capability(90):
+            return activation in (MoEActivation.SWIGLUOAI, MoEActivation.SILU)
         if activation == MoEActivation.SITU:
             return has_flashinfer_situ_activation()
         return activation in (
@@ -324,6 +333,11 @@ class TrtLlmMxfp4ExpertsMonolithic(
             (kMxfp4Static, None),
             (kMxfp4Static, kMxfp8Dynamic),
         ]
+        # SM90's wgmma kernels run MXFP4 weights on BF16 activations only.
+        if activation_key == kMxfp8Dynamic and current_platform.is_device_capability(
+            90
+        ):
+            return False
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
@@ -673,4 +687,7 @@ class TrtLlmMxfp4Mxfp8ExpertsModular(TrtLlmMxfp4ExpertsModularBase):
         SUPPORTED_W_A = [
             (kMxfp4Static, kMxfp8Dynamic),
         ]
+        # SM90's wgmma kernels run MXFP4 weights on BF16 activations only.
+        if current_platform.is_device_capability(90):
+            return False
         return (weight_key, activation_key) in SUPPORTED_W_A

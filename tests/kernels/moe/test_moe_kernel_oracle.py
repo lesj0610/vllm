@@ -1022,10 +1022,12 @@ def test_humming_moe_executed_activation_follows_conversion(monkeypatch):
 _EXPERTS = "vllm.model_executor.layers.fused_moe.experts."
 
 
-def _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_records):
+def _stub_flashinfer_records(
+    monkeypatch, capability, nvfp4_records, mxfp4_records, sm90_native=True
+):
     """Run on `capability` with every FlashInfer symbol the backends need present
     but for the NVFP4 and MXFP4 records that `nvfp4_records` and `mxfp4_records`
-    say its install provides."""
+    say its install provides, and SM90's TRT-LLM MXFP4 kernels, `sm90_native`."""
     p = current_platform
     monkeypatch.setattr(p, "is_cuda", lambda: True)
     monkeypatch.setattr(p, "has_device_capability", lambda c: capability >= c)
@@ -1042,6 +1044,7 @@ def _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_recor
         ("flashinfer_cutedsl_moe.has_flashinfer_nvfp4_records_moe", nvfp4_records),
         ("flashinfer_cutlass_moe.has_flashinfer_nvfp4_records_moe", nvfp4_records),
         ("trtllm_mxfp4_moe.has_flashinfer_mxfp4_records_moe", mxfp4_records),
+        ("trtllm_mxfp4_moe.has_flashinfer_fp4_moe_sm90", sm90_native),
         ("flashinfer_cutlass_moe.has_flashinfer_mxfp4_records_moe", mxfp4_records),
     ):
         monkeypatch.setattr(_EXPERTS + target, lambda present=present: present)
@@ -1050,16 +1053,18 @@ def _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_recor
     )
 
 
+@pytest.mark.parametrize("sm90_native", [False, True])
 @pytest.mark.parametrize("mxfp4_records", [False, True])
 @pytest.mark.parametrize("nvfp4_records", [False, True])
 @pytest.mark.parametrize("capability", [80, 89, 90, 100])
 def test_flashinfer_fp4_moe_backends_need_records_below_sm100(
-    monkeypatch, capability, nvfp4_records, mxfp4_records
+    monkeypatch, capability, nvfp4_records, mxfp4_records, sm90_native
 ):
     """Below SM100 FlashInfer runs its FP4 MoE backends on records, which its
     install may lack: they are then unsupported, so that auto falls through and
     an explicit request errors. SM100 and SM90's MXFP4 W4A16, which keeps its
-    native kernels, need none."""
+    native kernels, need none; SM90's TRT-LLM MXFP4 runs on its wgmma kernels
+    (SM100's weights, no records) or not at all."""
     from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (
         FlashInferCuteDSLExperts,
     )
@@ -1073,14 +1078,17 @@ def test_flashinfer_fp4_moe_backends_need_records_below_sm100(
         TrtLlmNvFp4ExpertsBase,
     )
 
-    _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_records)
+    _stub_flashinfer_records(
+        monkeypatch, capability, nvfp4_records, mxfp4_records, sm90_native
+    )
     below = capability < 100
     nvfp4_ok = nvfp4_records or not below
     mxfp4_ok = mxfp4_records or not below
+    trtllm_mxfp4_ok = sm90_native if capability == 90 else mxfp4_ok
 
     assert bool(TrtLlmNvFp4ExpertsBase._supports_current_device()) is nvfp4_ok
     assert bool(FlashInferCuteDSLExperts._supports_current_device()) is nvfp4_ok
-    assert bool(TrtLlmMxfp4ExpertsBase._supports_current_device()) is mxfp4_ok
+    assert bool(TrtLlmMxfp4ExpertsBase._supports_current_device()) is trtllm_mxfp4_ok
 
     supports = FlashInferExperts._supports_quant_scheme
     assert supports(kNvfp4Static, kNvfp4Dynamic) is nvfp4_ok
@@ -1114,17 +1122,19 @@ def test_nvfp4_auto_selects_flashinfer_only_with_records(
                 select_nvfp4_moe_backend(config, kNvfp4Static, kNvfp4Dynamic)
 
 
+@pytest.mark.parametrize("sm90_native", [False, True])
 @pytest.mark.parametrize("records", [False, True])
 @pytest.mark.parametrize("capability", [80, 90])
 def test_mxfp4_auto_selects_flashinfer_only_with_records(
-    monkeypatch, capability, records
+    monkeypatch, capability, records, sm90_native
 ):
     """As for NVFP4: gpt-oss auto and explicit requests need FlashInfer's MXFP4
-    records below SM100, but for SM90's native CUTLASS W4A16."""
+    records below SM100, but for SM90's native CUTLASS W4A16 and TRT-LLM, which
+    need its wgmma kernels instead."""
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 
-    _stub_flashinfer_records(monkeypatch, capability, False, records)
+    _stub_flashinfer_records(monkeypatch, capability, False, records, sm90_native)
     monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(
         mxfp4_oracle, "_user_moe_activation_override_is_set", lambda: False
@@ -1146,7 +1156,7 @@ def test_mxfp4_auto_selects_flashinfer_only_with_records(
             assert not backend.name.startswith("FLASHINFER")
 
     config.moe_backend = "flashinfer_trtllm"
-    if records:
+    if sm90_native if capability == 90 else records:
         backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(config, None)
         assert backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16
     else:
@@ -1160,6 +1170,70 @@ def test_mxfp4_auto_selects_flashinfer_only_with_records(
     else:
         with pytest.raises(ValueError):
             mxfp4_oracle.select_mxfp4_moe_backend(config, None)
+
+
+@pytest.mark.parametrize("capability", [80, 89, 90, 100])
+def test_trtllm_mxfp4_sm90_runs_swiglu_on_bf16_only(monkeypatch, capability):
+    """SM90's wgmma kernels run TRT-LLM's MXFP4 weights on BF16 activations and
+    SwiGLU only; the records kernels and SM100 keep their other activations."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsBase,
+        TrtLlmMxfp4ExpertsMonolithic,
+    )
+
+    _stub_flashinfer_records(monkeypatch, capability, True, True)
+    monkeypatch.setattr(
+        _EXPERTS + "trtllm_mxfp4_moe.has_flashinfer_situ_activation", lambda: True
+    )
+    sm90 = capability == 90
+    supports_activation = TrtLlmMxfp4ExpertsBase._supports_activation
+
+    assert supports_activation(MoEActivation.SILU)
+    assert supports_activation(MoEActivation.SWIGLUOAI)
+    assert supports_activation(MoEActivation.RELU2_NO_MUL) is not sm90
+    assert supports_activation(MoEActivation.SITU) is not sm90
+    assert TrtLlmMxfp4ExpertsBase._supports_no_act_and_mul() is not sm90
+    supports_scheme = TrtLlmMxfp4ExpertsMonolithic._supports_quant_scheme
+    assert supports_scheme(kMxfp4Static, None)
+    assert supports_scheme(kMxfp4Static, kMxfp8Dynamic) is not sm90
+
+
+def test_flashinfer_fp4_moe_sm90_query_tolerates_older_drivers(monkeypatch):
+    """FlashInfer's SM90 driver has not always taken `w4a16` or run TRT-LLM's
+    MXFP4 x BF16: the query then says no, as it does without the driver."""
+    pytest.importorskip("flashinfer")
+    from vllm.utils import flashinfer as vllm_fi
+
+    def without_w4a16_with_4over6(entry, *, per_token, nvfp4_4over6, activation_type):
+        return True
+
+    def without_w4a16(entry, *, per_token, activation_type):
+        return True
+
+    def trtllm_without_w4a16_kernels(entry, *, per_token, activation_type, w4a16=False):
+        return not w4a16
+
+    def with_w4a16_kernels(entry, *, per_token, activation_type, w4a16=False):
+        return entry == "trtllm" and w4a16 and not per_token
+
+    monkeypatch.setattr(vllm_fi, "has_flashinfer_moe", lambda: True)
+    for supports, expected in (
+        (None, False),
+        (without_w4a16_with_4over6, False),
+        (without_w4a16, False),
+        (trtllm_without_w4a16_kernels, False),
+        (with_w4a16_kernels, True),
+    ):
+        driver = SimpleNamespace(
+            **({} if supports is None else {"sm90_fp4_moe_supports": supports})
+        )
+        monkeypatch.setattr(vllm_fi, "_get_submodule", lambda name, d=driver: d)
+        vllm_fi.has_flashinfer_fp4_moe_sm90.cache_clear()
+        try:
+            assert vllm_fi.has_flashinfer_fp4_moe_sm90() is expected
+        finally:
+            vllm_fi.has_flashinfer_fp4_moe_sm90.cache_clear()
 
 
 def test_hpc_clamp_rejected_during_backend_selection():

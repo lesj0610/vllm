@@ -816,6 +816,30 @@ def has_flashinfer_mxfp4_records_moe() -> bool:
 
 
 @functools.cache
+def has_flashinfer_fp4_moe_sm90() -> bool:
+    """Return `True` if FlashInfer runs the TRT-LLM MXFP4 x BF16 MoE (SwiGLU) on SM90
+    (wgmma), on SM100's weights."""
+    if not has_flashinfer_moe():
+        return False
+    supports = getattr(
+        _get_submodule("flashinfer.fused_moe.sm90.driver"),
+        "sm90_fp4_moe_supports",
+        None,
+    )
+    # Earlier FlashInfer drivers take no `w4a16` and run no MXFP4 x BF16
+    if supports is None or "w4a16" not in inspect.signature(supports).parameters:
+        return False
+    from flashinfer.fused_moe.core import ActivationType
+
+    return supports(
+        "trtllm",
+        per_token=False,
+        activation_type=ActivationType.Swiglu,
+        w4a16=True,
+    )
+
+
+@functools.cache
 def has_flashinfer_cutedsl_grouped_gemm_nt_masked() -> bool:
     """Return `True` if FlashInfer CUTLASS fused MoE is available."""
     if not has_flashinfer_cutedsl():
