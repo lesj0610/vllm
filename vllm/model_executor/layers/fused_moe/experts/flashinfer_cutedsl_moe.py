@@ -35,6 +35,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_nvfp4,
+    flashinfer_nvfp4_4over6_from_env,
     has_flashinfer_cutedsl_moe_nvfp4,
     has_flashinfer_nvfp4_records_moe,
 )
@@ -243,6 +244,15 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             and moe_config.in_dtype != torch.bfloat16
         ):
             return False, f"kernel does not support W4A16 in {moe_config.in_dtype}"
+        if (
+            _below_sm100()
+            and activation_key == kNvfp4Dynamic
+            and flashinfer_nvfp4_4over6_from_env()
+        ):
+            # The records apply 4over6 to per-token activations only.
+            return False, (
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
+            )
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )

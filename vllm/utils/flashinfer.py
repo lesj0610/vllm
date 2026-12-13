@@ -791,6 +791,19 @@ def has_flashinfer_nvfp4_records_moe() -> bool:
     )
 
 
+def flashinfer_nvfp4_4over6_from_env() -> bool:
+    """Return `True` if FlashInfer's FLASHINFER_NVFP4_4OVER6* environment
+    selects the NVFP4 4over6 recipe, which its activation quantizers apply
+    when a call passes no recipe."""
+    if not has_flashinfer():
+        return False
+    from flashinfer.quantization.nvfp4_quantization_utils import (
+        current_nvfp4_4over6_config,
+    )
+
+    return current_nvfp4_4over6_config() is not None
+
+
 @functools.cache
 def has_flashinfer_mxfp4_records_moe() -> bool:
     """Return `True` if FlashInfer can prepare and run MXFP4 MoE records, which

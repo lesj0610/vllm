@@ -39,6 +39,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
+    flashinfer_nvfp4_4over6_from_env,
     has_flashinfer_nvfp4_records_moe,
     has_flashinfer_trtllm_fused_moe,
 )
@@ -71,6 +72,15 @@ class TrtLlmNvFp4ExpertsBase:
             and activation_key == kNvfp4DynamicToken
         ):
             return False, "SWIGLUSTEP requires per-tensor NVFP4 activation scales"
+        if (
+            activation_key == kNvfp4Dynamic
+            and not current_platform.has_device_capability(100)
+            and flashinfer_nvfp4_4over6_from_env()
+        ):
+            # The records apply 4over6 to per-token activations only.
+            return False, (
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
+            )
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )

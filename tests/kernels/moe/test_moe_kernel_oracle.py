@@ -120,6 +120,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
@@ -1112,6 +1113,43 @@ def test_nvfp4_auto_selects_flashinfer_only_with_records(
             config.moe_backend = name
             with pytest.raises(ValueError):
                 select_nvfp4_moe_backend(config, kNvfp4Static, kNvfp4Dynamic)
+
+
+@pytest.mark.parametrize("four_over_six", [False, True])
+@pytest.mark.parametrize("capability", [89, 100])
+def test_nvfp4_static_trtllm_skipped_under_env_4over6(
+    monkeypatch, capability, four_over_six
+):
+    """Below SM100 the TRTLLM and CuTe DSL records apply FlashInfer's 4over6
+    environment to per-token activations only, so with it set auto passes over
+    them for static ones to CUTLASS, which honors it, and an explicit request
+    errors."""
+    _stub_flashinfer_records(monkeypatch, capability, True, False)
+    for module in ("trtllm_nvfp4_moe", "flashinfer_cutedsl_moe"):
+        monkeypatch.setattr(
+            _EXPERTS + module + ".flashinfer_nvfp4_4over6_from_env",
+            lambda: four_over_six,
+        )
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    skipped = four_over_six and capability < 100
+
+    backend, _ = select_nvfp4_moe_backend(config, kNvfp4Static, kNvfp4Dynamic)
+    assert backend == (
+        NvFp4MoeBackend.FLASHINFER_CUTLASS
+        if skipped
+        else NvFp4MoeBackend.FLASHINFER_TRTLLM
+    )
+    backend, _ = select_nvfp4_moe_backend(config, kNvfp4Static, kNvfp4DynamicToken)
+    assert backend == NvFp4MoeBackend.FLASHINFER_TRTLLM
+
+    for name in ("flashinfer_trtllm", "flashinfer_cutedsl"):
+        config.moe_backend = name
+        if skipped:
+            with pytest.raises(ValueError, match="FLASHINFER_NVFP4_4OVER6"):
+                select_nvfp4_moe_backend(config, kNvfp4Static, kNvfp4Dynamic)
+        else:
+            backend, _ = select_nvfp4_moe_backend(config, kNvfp4Static, kNvfp4Dynamic)
+            assert backend.name == name.upper()
 
 
 @pytest.mark.parametrize("records", [False, True])
