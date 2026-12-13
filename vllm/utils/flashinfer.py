@@ -693,6 +693,23 @@ def has_flashinfer_bf16_fp4() -> bool:
 
 
 @functools.cache
+def has_flashinfer_sm89_fp4_dense() -> bool:
+    """Return `True` if FlashInfer has the SM89 NVFP4 dense GEMMs that quantize
+    the activation themselves (FP16 in the dense prep, BF16 to W4A8)."""
+    sm8x = _get_submodule("flashinfer.gemm.fp4_dense_sm8x")
+    sm89 = _get_submodule("flashinfer.gemm.fp4_dense_sm89")
+    return (
+        sm8x is not None
+        and hasattr(sm8x, "sm8x_mm_fp4_quantize_a")
+        and sm89 is not None
+        and all(
+            hasattr(sm89, name)
+            for name in ("prepare_mm_fp4_sm89", "mm_fp4_sm89_bf16a8")
+        )
+    )
+
+
+@functools.cache
 def is_flashinfer_fp4_gemm_supported(
     backend: str, compute_capability: int, weight_only: bool = False
 ) -> bool:
@@ -1207,6 +1224,80 @@ if has_flashinfer():
     )
     flashinfer_mm_bf16_fp4 = eager_bypass_custom_op(
         "flashinfer_mm_bf16_fp4", _flashinfer_mm_bf16_fp4
+    )
+
+    def _flashinfer_sm8x_mm_fp4_quantize_a(
+        a: torch.Tensor,
+        a_global_scale: torch.Tensor,
+        b: torch.Tensor,
+        b_descale: torch.Tensor,
+        alpha: torch.Tensor,
+        nvfp4_4over6_code: int,
+    ) -> torch.Tensor:
+        from flashinfer.gemm.fp4_dense_sm8x import sm8x_mm_fp4_quantize_a
+        from flashinfer.quantization.nvfp4_quantization_utils import (
+            nvfp4_4over6_from_code,
+        )
+
+        return sm8x_mm_fp4_quantize_a(
+            a,
+            a_global_scale,
+            b,
+            b_descale,
+            alpha,
+            nvfp4_4over6=nvfp4_4over6_from_code(nvfp4_4over6_code),
+        )
+
+    def _flashinfer_sm8x_mm_fp4_quantize_a_fake(
+        a: torch.Tensor,
+        a_global_scale: torch.Tensor,
+        b: torch.Tensor,
+        b_descale: torch.Tensor,
+        alpha: torch.Tensor,
+        nvfp4_4over6_code: int,
+    ) -> torch.Tensor:
+        return a.new_empty((a.shape[0], b.shape[1]))
+
+    direct_register_custom_op(
+        op_name="flashinfer_sm8x_mm_fp4_quantize_a",
+        op_func=_flashinfer_sm8x_mm_fp4_quantize_a,
+        fake_impl=_flashinfer_sm8x_mm_fp4_quantize_a_fake,
+    )
+    flashinfer_sm8x_mm_fp4_quantize_a = eager_bypass_custom_op(
+        "flashinfer_sm8x_mm_fp4_quantize_a", _flashinfer_sm8x_mm_fp4_quantize_a
+    )
+
+    def _flashinfer_mm_fp4_sm89_bf16a8(
+        x: torch.Tensor,
+        global_scale: torch.Tensor,
+        w: torch.Tensor,
+        w_sf: torch.Tensor,
+        alpha: torch.Tensor,
+        n: int,
+        k: int,
+    ) -> torch.Tensor:
+        from flashinfer.gemm.fp4_dense_sm89 import Sm89Fp4Weight, mm_fp4_sm89_bf16a8
+
+        return mm_fp4_sm89_bf16a8(x, global_scale, Sm89Fp4Weight(w, w_sf, n, k), alpha)
+
+    def _flashinfer_mm_fp4_sm89_bf16a8_fake(
+        x: torch.Tensor,
+        global_scale: torch.Tensor,
+        w: torch.Tensor,
+        w_sf: torch.Tensor,
+        alpha: torch.Tensor,
+        n: int,
+        k: int,
+    ) -> torch.Tensor:
+        return x.new_empty((x.shape[0], n), dtype=torch.bfloat16)
+
+    direct_register_custom_op(
+        op_name="flashinfer_mm_fp4_sm89_bf16a8",
+        op_func=_flashinfer_mm_fp4_sm89_bf16a8,
+        fake_impl=_flashinfer_mm_fp4_sm89_bf16a8_fake,
+    )
+    flashinfer_mm_fp4_sm89_bf16a8 = eager_bypass_custom_op(
+        "flashinfer_mm_fp4_sm89_bf16a8", _flashinfer_mm_fp4_sm89_bf16a8
     )
 
     def _flashinfer_mxfp4_quantize(
