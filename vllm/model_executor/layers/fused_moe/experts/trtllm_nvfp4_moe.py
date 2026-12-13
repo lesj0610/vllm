@@ -79,8 +79,7 @@ class TrtLlmNvFp4ExpertsBase:
         ):
             # The records apply 4over6 to per-token activations only.
             return False, (
-                "This backend requires per-token NVFP4 activations when "
-                "FLASHINFER_NVFP4_4OVER6 is enabled"
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
             )
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
