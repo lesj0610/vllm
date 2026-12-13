@@ -16,7 +16,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-    release_nvfp4_records_weights,
+    release_nvfp4_sm80_weights,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_type,
@@ -36,8 +36,8 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cutlass_fused_moe,
     has_flashinfer_cutlass_fused_moe,
-    has_flashinfer_mxfp4_records_moe,
-    has_flashinfer_nvfp4_records_moe,
+    has_flashinfer_mxfp4_sm80_moe,
+    has_flashinfer_nvfp4_sm80_moe,
 )
 
 if TYPE_CHECKING:
@@ -167,20 +167,20 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         "fake_input_scale",
     )
 
-    # Weight-shaped meta tensors, once FP4 records hold the weights.
+    # Weight-shaped meta tensors, once FP4 packed weights hold the weights.
     _weight_shapes: tuple[torch.Tensor, torch.Tensor] | None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.quant_config.use_nvfp4_w4a4:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
-        # Below SM100 the FP4 records hold the weights too (MXFP4's, with their
+        # Below SM100 the FP4 packed weights hold the weights too (MXFP4's, with their
         # global scales as the alphas, are all but SM90's W4A16).
         if not current_platform.has_device_capability(100) and (
             self.weight_quant_dtype == "nvfp4"
             or (self.weight_quant_dtype == "mxfp4" and self.g1_alphas is not None)
         ):
-            self._weight_shapes = release_nvfp4_records_weights(layer)
+            self._weight_shapes = release_nvfp4_sm80_weights(layer)
 
     def __init__(
         self,
@@ -238,7 +238,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def quantizes_nvfp4_input(quant_config: FusedMoEQuantConfig) -> bool:
-        """Below SM100 the NVFP4 records quantize the 16-bit input as they
+        """Below SM100 the SM80 NVFP4 kernels quantize the 16-bit input as they
         route it, in place of a separate quantization node. Like the GEMM2
         input's, their recipe follows FlashInfer's FLASHINFER_NVFP4_4OVER6*
         environment. The NVFP4 oracle sizes the all2all payload from this
@@ -299,14 +299,14 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         p = current_platform
         scheme = (weight_key, activation_key)
         if not p.has_device_capability(100):
-            # FlashInfer runs the FP4 MoE below SM100 on records, which its
+            # FlashInfer runs the FP4 MoE below SM100 on packed weights, which its
             # install must provide (but for SM90's native MXFP4 W4A16).
             if scheme in [(kNvfp4Static, kNvfp4Dynamic), (kNvfp4Static, None)]:
-                return has_flashinfer_nvfp4_records_moe()
+                return has_flashinfer_nvfp4_sm80_moe()
             if scheme == (kMxfp4Static, kMxfp8Dynamic) or (
                 scheme == (kMxfp4Static, None) and not p.has_device_capability(90)
             ):
-                return has_flashinfer_mxfp4_records_moe()
+                return has_flashinfer_mxfp4_sm80_moe()
         # The following are supported by FlashInferExperts:
         return (
             # unquantized and fp8 static per-tensor on 9.0+
@@ -469,7 +469,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             )
             # Flashinfer CUTLASS kernel takes scalar global scales,
             # min because inv_scale.
-            # Below SM100 they are records (prepare_records_nvfp4_weights); the
+            # Below SM100 they are packed weights (prepare_sm80_nvfp4_weights); the
             # SM100 kernels read them as int32.
             w1_scale, w2_scale = (
                 s.view(torch.int32) if s.dtype == torch.float8_e4m3fn else s
@@ -494,10 +494,10 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             fc1_expert_weights = w1.view(torch.long)
             fc2_expert_weights = w2.view(torch.long)
             if self._quantizes_nvfp4_input:
-                # The records quantize the 16-bit input as they route it.
+                # The SM80 kernels quantize the 16-bit input as they route it.
                 assert a1q_scale is None and hidden_states.dtype == self.out_dtype
         elif self.quant_config.use_nvfp4_w4a16:
-            # The weight scales alone (records and global per GEMM) keep the
+            # The weight scales alone (packed weights and global per GEMM) keep the
             # activations 16-bit.
             assert self.w1_scale is not None and self.w2_scale is not None
             quant_scales = [
@@ -543,7 +543,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 a1q_scale = None
                 use_w4_group_scaling = True
             if self.g1_alphas is not None:
-                # Records (below SM100 but SM90's W4A16): the global scales are
+                # Packed weights (below SM100 but SM90's W4A16): the global scales are
                 # the alphas.
                 quant_scales = [
                     self.w1_scale,

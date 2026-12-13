@@ -1023,9 +1023,9 @@ def test_humming_moe_executed_activation_follows_conversion(monkeypatch):
 _EXPERTS = "vllm.model_executor.layers.fused_moe.experts."
 
 
-def _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_records):
+def _stub_flashinfer_sm80_moe(monkeypatch, capability, nvfp4_sm80, mxfp4_sm80):
     """Run on `capability` with every FlashInfer symbol the backends need present
-    but for the NVFP4 and MXFP4 records that `nvfp4_records` and `mxfp4_records`
+    but for the NVFP4 and MXFP4 SM80 MoE that `nvfp4_sm80` and `mxfp4_sm80`
     say its install provides."""
     p = current_platform
     monkeypatch.setattr(p, "is_cuda", lambda: True)
@@ -1039,11 +1039,11 @@ def _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_recor
         ("trtllm_mxfp4_moe.has_flashinfer", True),
         ("flashinfer_cutedsl_moe.has_flashinfer_cutedsl_moe_nvfp4", True),
         ("flashinfer_cutlass_moe.has_flashinfer_cutlass_fused_moe", True),
-        ("trtllm_nvfp4_moe.has_flashinfer_nvfp4_records_moe", nvfp4_records),
-        ("flashinfer_cutedsl_moe.has_flashinfer_nvfp4_records_moe", nvfp4_records),
-        ("flashinfer_cutlass_moe.has_flashinfer_nvfp4_records_moe", nvfp4_records),
-        ("trtllm_mxfp4_moe.has_flashinfer_mxfp4_records_moe", mxfp4_records),
-        ("flashinfer_cutlass_moe.has_flashinfer_mxfp4_records_moe", mxfp4_records),
+        ("trtllm_nvfp4_moe.has_flashinfer_nvfp4_sm80_moe", nvfp4_sm80),
+        ("flashinfer_cutedsl_moe.has_flashinfer_nvfp4_sm80_moe", nvfp4_sm80),
+        ("flashinfer_cutlass_moe.has_flashinfer_nvfp4_sm80_moe", nvfp4_sm80),
+        ("trtllm_mxfp4_moe.has_flashinfer_mxfp4_sm80_moe", mxfp4_sm80),
+        ("flashinfer_cutlass_moe.has_flashinfer_mxfp4_sm80_moe", mxfp4_sm80),
     ):
         monkeypatch.setattr(_EXPERTS + target, lambda present=present: present)
     monkeypatch.setattr(
@@ -1051,13 +1051,13 @@ def _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_recor
     )
 
 
-@pytest.mark.parametrize("mxfp4_records", [False, True])
-@pytest.mark.parametrize("nvfp4_records", [False, True])
+@pytest.mark.parametrize("mxfp4_sm80", [False, True])
+@pytest.mark.parametrize("nvfp4_sm80", [False, True])
 @pytest.mark.parametrize("capability", [80, 89, 90, 100])
-def test_flashinfer_fp4_moe_backends_need_records_below_sm100(
-    monkeypatch, capability, nvfp4_records, mxfp4_records
+def test_flashinfer_fp4_moe_backends_need_sm80_kernels_below_sm100(
+    monkeypatch, capability, nvfp4_sm80, mxfp4_sm80
 ):
-    """Below SM100 FlashInfer runs its FP4 MoE backends on records, which its
+    """Below SM100 FlashInfer runs its FP4 MoE backends on SM80 kernels, which its
     install may lack: they are then unsupported, so that auto falls through and
     an explicit request errors. SM100 and SM90's MXFP4 W4A16, which keeps its
     native kernels, need none."""
@@ -1074,10 +1074,10 @@ def test_flashinfer_fp4_moe_backends_need_records_below_sm100(
         TrtLlmNvFp4ExpertsBase,
     )
 
-    _stub_flashinfer_records(monkeypatch, capability, nvfp4_records, mxfp4_records)
+    _stub_flashinfer_sm80_moe(monkeypatch, capability, nvfp4_sm80, mxfp4_sm80)
     below = capability < 100
-    nvfp4_ok = nvfp4_records or not below
-    mxfp4_ok = mxfp4_records or not below
+    nvfp4_ok = nvfp4_sm80 or not below
+    mxfp4_ok = mxfp4_sm80 or not below
 
     assert bool(TrtLlmNvFp4ExpertsBase._supports_current_device()) is nvfp4_ok
     assert bool(FlashInferCuteDSLExperts._supports_current_device()) is nvfp4_ok
@@ -1086,29 +1086,29 @@ def test_flashinfer_fp4_moe_backends_need_records_below_sm100(
     supports = FlashInferExperts._supports_quant_scheme
     assert supports(kNvfp4Static, kNvfp4Dynamic) is nvfp4_ok
     assert supports(kMxfp4Static, kMxfp8Dynamic) is mxfp4_ok
-    assert supports(kNvfp4Static, None) is (below and nvfp4_records)
-    w4a16_ok = mxfp4_records or capability >= 90  # SM90 is native
+    assert supports(kNvfp4Static, None) is (below and nvfp4_sm80)
+    w4a16_ok = mxfp4_sm80 or capability >= 90  # SM90 is native
     assert supports(kMxfp4Static, None) is (below and w4a16_ok)
 
 
-@pytest.mark.parametrize("records", [False, True])
+@pytest.mark.parametrize("sm80_moe", [False, True])
 @pytest.mark.parametrize("capability", [80, 90])
-def test_nvfp4_auto_selects_flashinfer_only_with_records(
-    monkeypatch, capability, records
+def test_nvfp4_auto_selects_flashinfer_only_with_sm80_kernels(
+    monkeypatch, capability, sm80_moe
 ):
     """Auto keeps FlashInfer ahead of the other backends below SM100, but only
-    when FlashInfer provides the records it runs on; an explicit request for it
+    when FlashInfer provides the SM80 kernels it runs on; an explicit request for it
     errors without them."""
-    _stub_flashinfer_records(monkeypatch, capability, records, False)
+    _stub_flashinfer_sm80_moe(monkeypatch, capability, sm80_moe, False)
     config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
 
     backend, _ = select_nvfp4_moe_backend(config, kNvfp4Static, kNvfp4Dynamic)
-    if records:
+    if sm80_moe:
         assert backend == NvFp4MoeBackend.FLASHINFER_TRTLLM
     else:
         assert not backend.name.startswith("FLASHINFER")
 
-    if not records:
+    if not sm80_moe:
         for name in ("flashinfer_trtllm", "flashinfer_cutlass", "flashinfer_cutedsl"):
             config.moe_backend = name
             with pytest.raises(ValueError):
@@ -1120,11 +1120,11 @@ def test_nvfp4_auto_selects_flashinfer_only_with_records(
 def test_nvfp4_static_trtllm_skipped_under_env_4over6(
     monkeypatch, capability, four_over_six
 ):
-    """Below SM100 the TRTLLM and CuTe DSL records apply FlashInfer's 4over6
+    """Below SM100 the TRTLLM and CuTe DSL SM80 kernels apply FlashInfer's 4over6
     environment to per-token activations only, so with it set auto passes over
     them for static ones to CUTLASS, which honors it, and an explicit request
     errors."""
-    _stub_flashinfer_records(monkeypatch, capability, True, False)
+    _stub_flashinfer_sm80_moe(monkeypatch, capability, True, False)
     for module in ("trtllm_nvfp4_moe", "flashinfer_cutedsl_moe"):
         monkeypatch.setattr(
             _EXPERTS + module + ".flashinfer_nvfp4_4over6_from_env",
@@ -1152,17 +1152,17 @@ def test_nvfp4_static_trtllm_skipped_under_env_4over6(
             assert backend.name == name.upper()
 
 
-@pytest.mark.parametrize("records", [False, True])
+@pytest.mark.parametrize("sm80_moe", [False, True])
 @pytest.mark.parametrize("capability", [80, 90])
-def test_mxfp4_auto_selects_flashinfer_only_with_records(
-    monkeypatch, capability, records
+def test_mxfp4_auto_selects_flashinfer_only_with_sm80_kernels(
+    monkeypatch, capability, sm80_moe
 ):
     """As for NVFP4: gpt-oss auto and explicit requests need FlashInfer's MXFP4
-    records below SM100, but for SM90's native CUTLASS W4A16."""
+    SM80 kernels below SM100, but for SM90's native CUTLASS W4A16."""
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 
-    _stub_flashinfer_records(monkeypatch, capability, False, records)
+    _stub_flashinfer_sm80_moe(monkeypatch, capability, False, sm80_moe)
     monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(
         mxfp4_oracle, "_user_moe_activation_override_is_set", lambda: False
@@ -1178,13 +1178,13 @@ def test_mxfp4_auto_selects_flashinfer_only_with_records(
 
     if capability == 80:
         backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(config, None)
-        if records:
+        if sm80_moe:
             assert backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16
         else:
             assert not backend.name.startswith("FLASHINFER")
 
     config.moe_backend = "flashinfer_trtllm"
-    if records:
+    if sm80_moe:
         backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(config, None)
         assert backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16
     else:
@@ -1192,7 +1192,7 @@ def test_mxfp4_auto_selects_flashinfer_only_with_records(
             mxfp4_oracle.select_mxfp4_moe_backend(config, None)
 
     config.moe_backend = "flashinfer_cutlass"
-    if records or capability == 90:
+    if sm80_moe or capability == 90:
         backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(config, None)
         assert backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16
     else:
@@ -1306,10 +1306,8 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
     [NvFp4MoeBackend.FLASHINFER_TRTLLM, NvFp4MoeBackend.FLASHINFER_CUTLASS],
     ids=lambda b: b.name,
 )
-def test_nvfp4_static_records_dispatch_unquantized(
-    backend, in_dtype, sm100, monkeypatch
-):
-    """Below SM100 the records quantize the static NVFP4 input themselves, so
+def test_nvfp4_static_sm80_dispatch_unquantized(backend, in_dtype, sm100, monkeypatch):
+    """Below SM100 the SM80 kernels quantize the static NVFP4 input themselves, so
     all2all must carry it 16-bit, by the same test the experts use."""
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda capability: sm100

@@ -19,7 +19,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-    release_nvfp4_records_weights,
+    release_nvfp4_sm80_weights,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
@@ -37,7 +37,7 @@ from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_nvfp4,
     flashinfer_nvfp4_4over6_from_env,
     has_flashinfer_cutedsl_moe_nvfp4,
-    has_flashinfer_nvfp4_records_moe,
+    has_flashinfer_nvfp4_sm80_moe,
 )
 
 logger = init_logger(__name__)
@@ -151,16 +151,16 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         self.autotune_use_cuda_graph = moe_config.max_capture_size > 0
         self._localized_kwargs: dict = {}
         self.w4a16 = quant_config.use_nvfp4_w4a16
-        # Weight-shaped meta tensors, once records hold the weights.
+        # Weight-shaped meta tensors, once packed weights hold the weights.
         self._weight_shapes: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if not self.w4a16:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
-        # Below SM100 the records hold the weights too.
+        # Below SM100 the packed weights hold the weights too.
         if _below_sm100():
-            self._weight_shapes = release_nvfp4_records_weights(layer)
+            self._weight_shapes = release_nvfp4_sm80_weights(layer)
         self._localized_kwargs = {}
         res = get_localized_resources()
         shards = getattr(layer, "localized_shards", None)
@@ -224,7 +224,7 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             p.is_cuda()
             and (
                 p.is_device_capability_family(100)
-                or (_below_sm100() and has_flashinfer_nvfp4_records_moe())
+                or (_below_sm100() and has_flashinfer_nvfp4_sm80_moe())
             )
             and has_flashinfer_cutedsl_moe_nvfp4()
         )
@@ -237,7 +237,7 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        # W4A16 (below SM100, on records) is verified with BF16 only.
+        # W4A16 (below SM100, on packed weights) is verified with BF16 only.
         if (
             _below_sm100()
             and activation_key is None
@@ -249,7 +249,7 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             and activation_key == kNvfp4Dynamic
             and flashinfer_nvfp4_4over6_from_env()
         ):
-            # The records apply 4over6 to per-token activations only.
+            # The SM80 kernels apply 4over6 to per-token activations only.
             return False, (
                 "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
             )
@@ -270,7 +270,7 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             (kNvfp4Static, kNvfp4Dynamic),
             (kNvfp4Static, kNvfp4DynamicToken),
         ]
-        if _below_sm100():  # W4A16 on records
+        if _below_sm100():  # W4A16 on packed weights
             SUPPORTED_W_A.append((kNvfp4Static, None))
         return (weight_key, activation_key) in SUPPORTED_W_A
 

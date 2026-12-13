@@ -250,12 +250,15 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
             return f"humming ({name})"
         nvfp4_backend = getattr(method, "nvfp4_backend", None)
         mxfp4_backend = getattr(method, "mxfp4_backend", None)
-        if (nvfp4_backend is not None and nvfp4.runs_on_records(nvfp4_backend)) or (
-            mxfp4_backend is not None and mxfp4.releases_records_weights(mxfp4_backend)
+        if (
+            nvfp4_backend is not None and nvfp4.runs_on_sm80_kernels(nvfp4_backend)
+        ) or (
+            mxfp4_backend is not None
+            and mxfp4.releases_checkpoint_weights(mxfp4_backend)
         ):
-            # the records are a second copy of the weights, which the experts
+            # the packed weights are a second copy of the weights, which the experts
             # release; a direct reload would keep their checkpoint storage
-            return f"FlashInfer records MoE ({name})"
+            return f"FlashInfer SM80 MoE ({name})"
     return None
 
 

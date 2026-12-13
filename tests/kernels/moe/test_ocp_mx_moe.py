@@ -66,8 +66,8 @@ HOPPER_MXFP4_BF16_AVAILABLE = (
     and has_flashinfer()
 )
 
-# Below SM100 FlashInfer runs MXFP4 MoE on records (software kernels).
-FLASHINFER_MXFP4_RECORDS_AVAILABLE = (
+# Below SM100 FlashInfer runs MXFP4 MoE on packed weights (software kernels).
+FLASHINFER_MXFP4_SM80_AVAILABLE = (
     current_platform.is_cuda()
     and current_platform.has_device_capability(80)
     and not current_platform.has_device_capability(100)
@@ -1443,9 +1443,9 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
         interleaved_scales.append(scale.clone())
         return scale
 
-    # The native layouts (test_flashinfer_mxfp4_records covers the records).
+    # The native layouts (test_flashinfer_mxfp4_sm80 covers the packed weights).
     monkeypatch.setattr(
-        "vllm.model_executor.layers.fused_moe.oracle.mxfp4._runs_on_records",
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4._runs_on_sm80_kernels",
         lambda backend: False,
     )
     monkeypatch.setattr("flashinfer.block_scale_interleave", record_scale_interleave)
@@ -1495,11 +1495,11 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
 @pytest.mark.parametrize("moe_backend", ["flashinfer_trtllm", "flashinfer_cutlass"])
 @pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.skipif(
-    not FLASHINFER_MXFP4_RECORDS_AVAILABLE,
-    reason="FlashInfer runs MXFP4 MoE on records from SM80 to SM90",
+    not FLASHINFER_MXFP4_SM80_AVAILABLE,
+    reason="FlashInfer runs MXFP4 MoE on packed weights from SM80 to SM90",
 )
-def test_flashinfer_mxfp4_records(monkeypatch, workspace_init, moe_backend, mxfp8):
-    """A gpt-oss MXFP4 layer on FlashInfer's records, pinned by an explicit
+def test_flashinfer_mxfp4_sm80(monkeypatch, workspace_init, moe_backend, mxfp8):
+    """A gpt-oss MXFP4 layer on FlashInfer's packed weights, pinned by an explicit
     moe_backend."""
     import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -1512,7 +1512,7 @@ def test_flashinfer_mxfp4_records(monkeypatch, workspace_init, moe_backend, mxfp
     native = current_platform.has_device_capability(90) and not mxfp8
     if moe_backend == "flashinfer_cutlass" and native:
         pytest.skip("SM90 runs the CUTLASS W4A16 natively")
-    # gpt-oss sizes, which the records leave unpadded
+    # gpt-oss sizes, which the SM80 kernels leave unpadded
     num_experts, topk, size, num_tokens = 8, 4, 2880, 32
     act_key = kMxfp8Dynamic if mxfp8 else None
     monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
@@ -1599,7 +1599,7 @@ def test_flashinfer_mxfp4_records(monkeypatch, workspace_init, moe_backend, mxfp
         quant_config, moe_config, experts_cls, backend
     )
     kernel.fused_experts.process_weights_after_loading(layer)
-    if moe_backend == "flashinfer_cutlass":  # the records hold the weights
+    if moe_backend == "flashinfer_cutlass":  # the packed weights hold the weights
         assert layer.w13_weight.numel() == layer.w2_weight.numel() == 0
 
     common = dict(
@@ -3198,7 +3198,7 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
 def test_gpt_oss_priority_triton_vs_flashinfer_trtllm(
     monkeypatch: pytest.MonkeyPatch, capability: int, triton_first: bool
 ):
-    """SM90 runs the FlashInfer TRT-LLM backends on records, so auto keeps TRITON
+    """SM90 runs the FlashInfer TRT-LLM backends on packed weights, so auto keeps TRITON
     ahead of them there; elsewhere the order is unchanged."""
     import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend

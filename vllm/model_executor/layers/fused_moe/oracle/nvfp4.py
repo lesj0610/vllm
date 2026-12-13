@@ -28,7 +28,7 @@ from vllm.model_executor.layers.quantization.utils.b12x_moe import (
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     nvfp4_swizzled_scale_to_cutedsl_mma_view,
     prepare_nvfp4_moe_layer_for_fi_or_cutlass,
-    prepare_nvfp4_moe_layer_for_fi_records,
+    prepare_nvfp4_moe_layer_for_fi_sm80,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -84,10 +84,10 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
 ]
 
 
-def runs_on_records(backend: NvFp4MoeBackend) -> bool:
-    """Whether FlashInfer runs the backend on records (software kernels): below
-    SM100. The records hold the weights too, so its experts release them
-    (`release_nvfp4_records_weights`), which direct reload cannot allow."""
+def runs_on_sm80_kernels(backend: NvFp4MoeBackend) -> bool:
+    """Whether FlashInfer runs the backend on packed weights (software kernels): below
+    SM100. The packed weights hold the weights too, so its experts release them
+    (`release_nvfp4_sm80_weights`), which direct reload cannot allow."""
     return backend in (
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
         NvFp4MoeBackend.FLASHINFER_CUTLASS,
@@ -405,8 +405,8 @@ def convert_to_nvfp4_moe_kernel_format(
         num_experts = w13.shape[0]
         a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
         a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
-    if runs_on_records(nvfp4_backend):
-        # Below SM100 FlashInfer runs these on records.
+    if runs_on_sm80_kernels(nvfp4_backend):
+        # Below SM100 FlashInfer runs these on packed weights.
         assert a13_scale is not None and a2_scale is not None
         (
             w13,
@@ -417,7 +417,7 @@ def convert_to_nvfp4_moe_kernel_format(
             w2_scale,
             w2_scale_2,
             a2_scale,
-        ) = prepare_nvfp4_moe_layer_for_fi_records(
+        ) = prepare_nvfp4_moe_layer_for_fi_sm80(
             backend=nvfp4_backend,
             layer=layer,
             w13=w13,
@@ -617,7 +617,7 @@ def make_nvfp4_moe_quant_config(
     use_a16: bool = False,
 ) -> FusedMoEQuantConfig:
     use_a16 = _use_a16(backend, use_a16)
-    # Records prepared below SM100 (prepare_records_nvfp4_weights) are read
+    # Packed weights prepared below SM100 (prepare_sm80_nvfp4_weights) are read
     # as is.
     if (
         backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL

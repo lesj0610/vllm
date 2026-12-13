@@ -301,18 +301,18 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
 
         n, k = layer.weight.shape[0], 2 * layer.weight.shape[1]
         dtype = getattr(layer, "params_dtype", torch.get_default_dtype())
-        recipe = current_nvfp4_4over6_config()
+        nvfp4_4over6_config = current_nvfp4_4over6_config()
         # W4A8 runs the NVFP4 activation as FP8, which strict mode forbids.
         if (
             dtype == torch.bfloat16
-            and recipe is None
+            and nvfp4_4over6_config is None
             and not envs.VLLM_STRICT_QUANT_SCHEME
             and n % 128 == 0
             and k % 64 == 0
         ):
-            from flashinfer.gemm.fp4_dense_sm89 import prepare_mm_fp4_sm89
+            from flashinfer.gemm.fp4_dense_sm89 import sm89_prepare_fp4_weights
 
-            weight = prepare_mm_fp4_sm89(
+            weight = sm89_prepare_fp4_weights(
                 layer.weight.data.t(), swizzle_blockscale(layer.weight_scale.data)
             )
             replace_parameter(layer, "weight", weight.w)
@@ -328,7 +328,7 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
                 "FlashInfer SM89 NVFP4 GEMM runs BF16 NVFP4 activations as FP8 "
                 "(W4A8). Set VLLM_STRICT_QUANT_SCHEME=1 to keep them NVFP4."
             )
-            layer.flashinfer_sm89_gemm = "w4a8"
+            layer.flashinfer_sm89_gemm = "quantize_a_fp8"
             layer.flashinfer_sm89_nk = (n, k)
             return
 
@@ -345,7 +345,7 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
             return
         # The recipe's global scale is e4m3_max * 6 / amax; the checkpoint's
         # assumes 448.
-        e4m3_max = nvfp4_e4m3_max(recipe)
+        e4m3_max = nvfp4_e4m3_max(nvfp4_4over6_config)
         if e4m3_max != 448.0:
             replace_parameter(
                 layer,
@@ -354,7 +354,7 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
             )
             replace_parameter(layer, "alpha", layer.alpha.data * (448.0 / e4m3_max))
         layer.flashinfer_sm89_gemm = "quantize_a"
-        layer.flashinfer_nvfp4_4over6_code = nvfp4_4over6_code(recipe)
+        layer.flashinfer_nvfp4_4over6_code = nvfp4_4over6_code(nvfp4_4over6_config)
 
     def apply_weights(
         self,
@@ -368,14 +368,14 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
         assert isinstance(x, torch.Tensor)
 
         from vllm.utils.flashinfer import (
-            flashinfer_mm_fp4_sm89_bf16a8,
             flashinfer_sm8x_mm_fp4_quantize_a,
+            flashinfer_sm89_mm_fp4_quantize_a_fp8,
         )
 
         output_size = layer.output_size_per_partition
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
-        if gemm == "w4a8":
-            out = flashinfer_mm_fp4_sm89_bf16a8(
+        if gemm == "quantize_a_fp8":
+            out = flashinfer_sm89_mm_fp4_quantize_a_fp8(
                 x_2d,
                 layer.input_global_scale_inv,
                 layer.weight,

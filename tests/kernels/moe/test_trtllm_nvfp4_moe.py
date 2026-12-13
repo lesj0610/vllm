@@ -16,7 +16,7 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import (
     check_deferred_moe_finalize,
-    make_nvfp4_records,
+    make_nvfp4_sm80_weights,
     make_test_quant_config,
 )
 from tests.kernels.quantization.nvfp4_utils import (
@@ -114,9 +114,9 @@ def _prepare_weights(
     activation: MoEActivation,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Lay the test weights out for the kernel and set their scales in
-    `quant_config`: shuffled from SM100 on, records below."""
+    `quant_config`: shuffled from SM100 on, packed weights below."""
     if not current_platform.has_device_capability(100):
-        quant_config._w1.scale, quant_config._w2.scale = make_nvfp4_records(
+        quant_config._w1.scale, quant_config._w2.scale = make_nvfp4_sm80_weights(
             NvFp4MoeBackend.FLASHINFER_TRTLLM, w1_q, w2_q, quant_config, activation
         )
         return w1_q, w2_q
@@ -176,7 +176,7 @@ def _make_trtllm_fp4_moe_kernel(
     fake_layer.w2_weight_scale_2 = quant_config.g2_alphas
     fake_layer.w13_input_scale = torch.ones_like(quant_config.g1_alphas)
     fake_layer.w2_input_scale = torch.ones_like(quant_config.g2_alphas)
-    # Below SM100 the experts release these, as the records hold them too.
+    # Below SM100 the experts release these, as the packed weights hold them too.
     fake_layer.w13_weight = torch.nn.Parameter(w1, requires_grad=False)
     fake_layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
     experts.process_weights_after_loading(fake_layer)

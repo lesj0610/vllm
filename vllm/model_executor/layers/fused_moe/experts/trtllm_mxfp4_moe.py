@@ -31,7 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_mxfp4_records_moe
+from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_mxfp4_sm80_moe
 
 
 class TrtLlmMxfp4ExpertsBase:
@@ -255,7 +255,7 @@ class TrtLlmMxfp4ExpertsBase:
 
     @staticmethod
     def _supports_current_device() -> bool:
-        """Supports SM100 and, on FlashInfer's records kernels, SM80 to SM90."""
+        """Supports SM100 and, on FlashInfer's SM80 kernels, SM80 to SM90."""
         p = current_platform
         return (
             p.is_cuda()
@@ -264,7 +264,7 @@ class TrtLlmMxfp4ExpertsBase:
                 or (
                     p.has_device_capability(80)
                     and not p.has_device_capability(100)
-                    and has_flashinfer_mxfp4_records_moe()
+                    and has_flashinfer_mxfp4_sm80_moe()
                 )
             )
             and has_flashinfer()
@@ -409,7 +409,7 @@ class TrtLlmMxfp4ExpertsMonolithic(
             gemm2_weights_scale=self.w2_scale,
             gemm2_bias=self.w2_bias,
             output1_scale_scalar=None,
-            # The records' global scales below SM100, else None.
+            # The packed weights' global scales below SM100, else None.
             output1_scale_gate_scalar=self.quant_config.g1_alphas,
             output2_scale_scalar=self.quant_config.g2_alphas,
             num_experts=global_num_experts,
@@ -546,7 +546,7 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
             gemm2_weights_scale=self.w2_scale,
             gemm2_bias=self.w2_bias,
             output1_scale_scalar=None,
-            # The records' global scales below SM100, else None.
+            # The packed weights' global scales below SM100, else None.
             output1_scale_gate_scalar=self.quant_config.g1_alphas,
             output2_scale_scalar=self.quant_config.g2_alphas,
             num_experts=global_num_experts,

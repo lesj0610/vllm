@@ -515,17 +515,17 @@ def make_test_quant_config(
     )
 
 
-def make_nvfp4_records(
+def make_nvfp4_sm80_weights(
     backend: "NvFp4MoeBackend",
     w1_q: torch.Tensor,
     w2_q: torch.Tensor,
     quant_config: FusedMoEQuantConfig,
     activation: MoEActivation,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The records FlashInfer runs `backend` on below SM100, prepared from the
+    """The packed weights FlashInfer runs `backend` on below SM100, prepared from the
     NVFP4 weights of `make_test_quant_config` as the model loader does."""
     from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-        prepare_nvfp4_moe_layer_for_fi_records,
+        prepare_nvfp4_moe_layer_for_fi_sm80,
     )
 
     assert quant_config.w1_scale is not None and quant_config.w2_scale is not None
@@ -542,7 +542,7 @@ def make_nvfp4_records(
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel()
     )
     one = torch.ones(1, device=w1_q.device)
-    prepared = prepare_nvfp4_moe_layer_for_fi_records(
+    prepared = prepare_nvfp4_moe_layer_for_fi_sm80(
         backend,
         layer,  # type: ignore[arg-type]
         w13=w1_q.clone(),  # may be reordered in place

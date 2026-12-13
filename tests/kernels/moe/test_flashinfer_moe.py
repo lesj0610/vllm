@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tests.kernels.moe.utils import make_nvfp4_records, make_test_quant_config
+from tests.kernels.moe.utils import make_nvfp4_sm80_weights, make_test_quant_config
 from tests.kernels.quantization.nvfp4_utils import (
     FLOAT4_E2M1_MAX,
     FLOAT8_E4M3_MAX,
@@ -161,9 +161,9 @@ def test_flashinfer_fp4_moe_no_graph(
         assert w1_scale is not None
         assert w2_scale is not None
         if not current_platform.has_device_capability(100):
-            # Below SM100 FlashInfer runs on records, reading only the shapes of
+            # Below SM100 FlashInfer runs on packed weights, reading only the shapes of
             # the weights.
-            quant_config._w1.scale, quant_config._w2.scale = make_nvfp4_records(
+            quant_config._w1.scale, quant_config._w2.scale = make_nvfp4_sm80_weights(
                 NvFp4MoeBackend.FLASHINFER_CUTLASS, w1_q, w2_q, quant_config, activation
             )
 

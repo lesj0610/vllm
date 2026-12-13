@@ -286,7 +286,7 @@ def _direct_mode(monkeypatch):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
 
 
-def _records_model(monkeypatch, family, backend, capability) -> torch.nn.Module:
+def _sm80_moe_model(monkeypatch, family, backend, capability) -> torch.nn.Module:
     """A model with one MoE layer whose quant method has `backend`, on a device
     of `capability`."""
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4, nvfp4
@@ -492,29 +492,29 @@ class TestRefusals:
     @pytest.mark.parametrize(
         "family, backend, capability, refused",
         [
-            # FlashInfer runs these on records below SM100
+            # FlashInfer runs these on packed weights below SM100
             ("nvfp4", "FLASHINFER_TRTLLM", 80, True),
             ("nvfp4", "FLASHINFER_CUTLASS", 80, True),
             ("nvfp4", "FLASHINFER_CUTEDSL", 90, True),
             ("mxfp4", "FLASHINFER_CUTLASS_MXFP4_MXFP8", 80, True),
             ("mxfp4", "FLASHINFER_CUTLASS_MXFP4_BF16", 80, True),
-            # native kernels, no records
+            # native kernels, no packed weights
             ("nvfp4", "FLASHINFER_CUTLASS", 100, False),
             ("nvfp4", "MARLIN", 80, False),
             ("mxfp4", "FLASHINFER_CUTLASS_MXFP4_BF16", 90, False),
             ("mxfp4", "MARLIN", 80, False),
-            # TRT-LLM's records are views of the weights: nothing is released
+            # TRT-LLM's packed weights are views of the weights: nothing is released
             ("mxfp4", "FLASHINFER_TRTLLM_MXFP4_BF16", 80, False),
         ],
     )
-    def test_flashinfer_records_moe_refused(
+    def test_flashinfer_sm80_moe_refused(
         self, monkeypatch, family, backend, capability, refused
     ):
-        # the experts release the weights the records hold too, and a direct
+        # the experts release the weights the packed weights hold too, and a direct
         # reload would keep the checkpoint storage of the released ones
-        model = _records_model(monkeypatch, family, backend, capability)
+        model = _sm80_moe_model(monkeypatch, family, backend, capability)
         if refused:
-            with pytest.raises(RuntimeError, match="FlashInfer records MoE"):
+            with pytest.raises(RuntimeError, match="FlashInfer SM80 MoE"):
                 record_checkpoint_layout(model)
             assert not reloads_directly(model)
         else:
@@ -903,21 +903,21 @@ def test_auto_refused_model_reloads_layerwise(monkeypatch):
     assert reloads_directly(_cold_start(_checkpoint()))
 
 
-def test_auto_records_moe_releases_weights_and_reloads_layerwise(monkeypatch):
+def test_auto_sm80_moe_releases_weights_and_reloads_layerwise(monkeypatch):
     from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-        release_nvfp4_records_weights,
+        release_nvfp4_sm80_weights,
     )
     from vllm.model_executor.model_loader.reload import lifecycle
 
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
     config = _config(weight_transfer_config=_IPC)
     monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
-    model = _records_model(monkeypatch, "nvfp4", "FLASHINFER_CUTLASS", 80)
+    model = _sm80_moe_model(monkeypatch, "nvfp4", "FLASHINFER_CUTLASS", 80)
     record_checkpoint_layout(model)  # cold start: refused, no checkpoint layout
     assert not reloads_directly(model)
     assert not any(hasattr(p, "_ckpt") for p in model.parameters())
     # so the experts' release frees the checkpoint storage
-    release_nvfp4_records_weights(model.moe)
+    release_nvfp4_sm80_weights(model.moe)
     assert [p.untyped_storage().nbytes() for p in model.parameters()] == [0, 0]
     calls = []
     monkeypatch.setattr(

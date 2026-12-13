@@ -566,7 +566,7 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     return w13, w13_scale, w13_scale_2, a13_scale, w2, w2_scale, w2_scale_2, a2_scale
 
 
-def prepare_nvfp4_moe_layer_for_fi_records(
+def prepare_nvfp4_moe_layer_for_fi_sm80(
     backend: "NvFp4MoeBackend",
     layer: "RoutedExperts",
     w13: torch.Tensor,
@@ -589,11 +589,11 @@ def prepare_nvfp4_moe_layer_for_fi_records(
 ]:
     """Prepare the FlashInfer TRT-LLM, CUTLASS and CuteDSL NVFP4 MoE below SM100.
 
-    FlashInfer runs them there on records, which hold the codes and block
+    FlashInfer runs them there on packed weights, which hold the codes and block
     scales together and are returned in the block-scale slots. The experts
     release the weights, of which FlashInfer then reads only the shapes.
     """
-    from flashinfer.fused_moe import prepare_records_nvfp4_weights
+    from flashinfer.fused_moe import prepare_sm80_nvfp4_weights
 
     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
 
@@ -605,7 +605,7 @@ def prepare_nvfp4_moe_layer_for_fi_records(
     a2_scale = amax_for_moe_activation_quant(a2_scale, enable_eplb).repeat(num_experts)
 
     # Gated rows in FlashInfer's [up; gate] order, which all three take on
-    # records; SWIGLUOAI checkpoints interleave gate and up rows.
+    # packed weights; SWIGLUOAI checkpoints interleave gate and up rows.
     gated = layer.activation.is_gated
     if gated and (
         backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
@@ -617,7 +617,7 @@ def prepare_nvfp4_moe_layer_for_fi_records(
     elif gated:
         w13, w13_scale = reorder_w1w3_to_w3w1(w13, w13_scale)
 
-    # Records take a gated intermediate size in multiples of 64 (else 16) and
+    # The SM80 kernels take a gated intermediate size in multiples of 64 (else 16) and
     # a hidden size in multiples of 16, so the activations stay unpadded.
     w13, w13_scale, w2, w2_scale, padded_intermediate = align_fp4_moe_weights_for_fi(
         w13,
@@ -629,7 +629,7 @@ def prepare_nvfp4_moe_layer_for_fi_records(
     )
     layer.moe_config.intermediate_size_per_partition = padded_intermediate
 
-    records = prepare_records_nvfp4_weights(
+    packed = prepare_sm80_nvfp4_weights(
         w13.view(torch.uint8),
         w13_scale.view(torch.float8_e4m3fn),
         w13_scale_2,
@@ -641,15 +641,15 @@ def prepare_nvfp4_moe_layer_for_fi_records(
         intermediate_size=padded_intermediate,
         activation_type=activation_to_flashinfer_int(layer.activation),
     )
-    w13_scale, w2_scale = records["w1"], records["w2"]
+    w13_scale, w2_scale = packed["w1"], packed["w2"]
 
     return w13, w13_scale, w13_scale_2, a13_scale, w2, w2_scale, w2_scale_2, a2_scale
 
 
-def release_nvfp4_records_weights(
+def release_nvfp4_sm80_weights(
     layer: torch.nn.Module,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Release the weights the records hold too (FlashInfer below SM100), and
+    """Release the weights the packed weights hold too (FlashInfer below SM100), and
     return meta tensors of their shapes, all FlashInfer then reads of them."""
     shapes = []
     for name in ("w13_weight", "w2_weight"):

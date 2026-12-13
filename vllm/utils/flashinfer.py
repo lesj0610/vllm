@@ -704,7 +704,7 @@ def has_flashinfer_sm89_fp4_dense() -> bool:
         and sm89 is not None
         and all(
             hasattr(sm89, name)
-            for name in ("prepare_mm_fp4_sm89", "mm_fp4_sm89_bf16a8")
+            for name in ("sm89_prepare_fp4_weights", "sm89_mm_fp4_quantize_a_fp8")
         )
     )
 
@@ -790,22 +790,20 @@ def has_flashinfer_cutlass_fused_moe() -> bool:
     return True
 
 
-def _has_flashinfer_records_moe(fmt: str, runners: tuple[str, ...]) -> bool:
+def _has_flashinfer_sm80_moe(fmt: str, runners: tuple[str, ...]) -> bool:
     if not has_flashinfer_moe():
         return False
     mod = _get_submodule("flashinfer.fused_moe")
     return mod is not None and all(
-        hasattr(mod, name) for name in (f"prepare_records_{fmt}_weights", *runners)
+        hasattr(mod, name) for name in (f"prepare_sm80_{fmt}_weights", *runners)
     )
 
 
 @functools.cache
-def has_flashinfer_nvfp4_records_moe() -> bool:
-    """Return `True` if FlashInfer can prepare and run NVFP4 MoE records, which
+def has_flashinfer_nvfp4_sm80_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run its SM80 NVFP4 MoE, which
     run the NVFP4 MoE below SM100."""
-    return _has_flashinfer_records_moe(
-        "nvfp4", ("RecordsNvfp4Runner", "RecordsNvfp4Bf16Runner")
-    )
+    return _has_flashinfer_sm80_moe("nvfp4", ("Sm80Nvfp4Runner", "Sm80Nvfp4Bf16Runner"))
 
 
 def flashinfer_nvfp4_4over6_from_env() -> bool:
@@ -822,10 +820,10 @@ def flashinfer_nvfp4_4over6_from_env() -> bool:
 
 
 @functools.cache
-def has_flashinfer_mxfp4_records_moe() -> bool:
-    """Return `True` if FlashInfer can prepare and run MXFP4 MoE records, which
+def has_flashinfer_mxfp4_sm80_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run its SM80 MXFP4 MoE, which
     run the MXFP4 MoE below SM100 (but SM90's W4A16)."""
-    return _has_flashinfer_records_moe("mxfp4", ("RecordsMxfp4Runner",))
+    return _has_flashinfer_sm80_moe("mxfp4", ("Sm80Mxfp4Runner",))
 
 
 @functools.cache
@@ -1267,7 +1265,7 @@ if has_flashinfer():
         "flashinfer_sm8x_mm_fp4_quantize_a", _flashinfer_sm8x_mm_fp4_quantize_a
     )
 
-    def _flashinfer_mm_fp4_sm89_bf16a8(
+    def _flashinfer_sm89_mm_fp4_quantize_a_fp8(
         x: torch.Tensor,
         global_scale: torch.Tensor,
         w: torch.Tensor,
@@ -1276,11 +1274,16 @@ if has_flashinfer():
         n: int,
         k: int,
     ) -> torch.Tensor:
-        from flashinfer.gemm.fp4_dense_sm89 import Sm89Fp4Weight, mm_fp4_sm89_bf16a8
+        from flashinfer.gemm.fp4_dense_sm89 import (
+            Sm89Fp4Weight,
+            sm89_mm_fp4_quantize_a_fp8,
+        )
 
-        return mm_fp4_sm89_bf16a8(x, global_scale, Sm89Fp4Weight(w, w_sf, n, k), alpha)
+        return sm89_mm_fp4_quantize_a_fp8(
+            x, global_scale, Sm89Fp4Weight(w, w_sf, n, k), alpha
+        )
 
-    def _flashinfer_mm_fp4_sm89_bf16a8_fake(
+    def _flashinfer_sm89_mm_fp4_quantize_a_fp8_fake(
         x: torch.Tensor,
         global_scale: torch.Tensor,
         w: torch.Tensor,
@@ -1292,12 +1295,12 @@ if has_flashinfer():
         return x.new_empty((x.shape[0], n), dtype=torch.bfloat16)
 
     direct_register_custom_op(
-        op_name="flashinfer_mm_fp4_sm89_bf16a8",
-        op_func=_flashinfer_mm_fp4_sm89_bf16a8,
-        fake_impl=_flashinfer_mm_fp4_sm89_bf16a8_fake,
+        op_name="flashinfer_sm89_mm_fp4_quantize_a_fp8",
+        op_func=_flashinfer_sm89_mm_fp4_quantize_a_fp8,
+        fake_impl=_flashinfer_sm89_mm_fp4_quantize_a_fp8_fake,
     )
-    flashinfer_mm_fp4_sm89_bf16a8 = eager_bypass_custom_op(
-        "flashinfer_mm_fp4_sm89_bf16a8", _flashinfer_mm_fp4_sm89_bf16a8
+    flashinfer_sm89_mm_fp4_quantize_a_fp8 = eager_bypass_custom_op(
+        "flashinfer_sm89_mm_fp4_quantize_a_fp8", _flashinfer_sm89_mm_fp4_quantize_a_fp8
     )
 
     def _flashinfer_mxfp4_quantize(

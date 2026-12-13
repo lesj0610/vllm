@@ -22,7 +22,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
 )
 from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-    release_nvfp4_records_weights,
+    release_nvfp4_sm80_weights,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
@@ -40,7 +40,7 @@ from vllm.model_executor.utils import is_weights_pre_processed, replace_paramete
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_nvfp4_4over6_from_env,
-    has_flashinfer_nvfp4_records_moe,
+    has_flashinfer_nvfp4_sm80_moe,
     has_flashinfer_trtllm_fused_moe,
 )
 
@@ -77,7 +77,7 @@ class TrtLlmNvFp4ExpertsBase:
             and not current_platform.has_device_capability(100)
             and flashinfer_nvfp4_4over6_from_env()
         ):
-            # The records apply 4over6 to per-token activations only.
+            # The SM80 kernels apply 4over6 to per-token activations only.
             return False, (
                 "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
             )
@@ -111,7 +111,7 @@ class TrtLlmNvFp4ExpertsBase:
         self.local_num_experts = moe_config.num_local_experts
         self.ep_rank = moe_config.moe_parallel_config.ep_rank
         self.is_situ = moe_config.activation == MoEActivation.SITU
-        # Weight-shaped meta tensors, once records hold the weights.
+        # Weight-shaped meta tensors, once packed weights hold the weights.
         self._weight_shapes: tuple[torch.Tensor, torch.Tensor] | None = None
 
         self.g1_scale_c = self._compute_g1_scale_c()
@@ -193,7 +193,7 @@ class TrtLlmNvFp4ExpertsBase:
         w1_scale = self.quant_config.w1_scale
         w2_scale = self.quant_config.w2_scale
         assert w1_scale is not None and w2_scale is not None
-        # Below SM100 they are records (prepare_records_nvfp4_weights); the
+        # Below SM100 they are packed weights (prepare_sm80_nvfp4_weights); the
         # SM100 kernels read E4M3 bytes.
         if not current_platform.has_device_capability(100):
             return w1_scale, w2_scale
@@ -252,21 +252,21 @@ class TrtLlmNvFp4ExpertsBase:
             replace_parameter(layer, "gemm1_alpha", self.gemm1_alpha)
             self.gemm1_alpha = layer.gemm1_alpha
 
-        # Below SM100 the records hold the weights too.
+        # Below SM100 the packed weights hold the weights too.
         if not current_platform.has_device_capability(100):
-            self._weight_shapes = release_nvfp4_records_weights(layer)
+            self._weight_shapes = release_nvfp4_sm80_weights(layer)
 
     @staticmethod
     def _supports_current_device() -> bool:
         """Supports SM80 to SM10x; below SM100 FlashInfer runs the MoE on
-        records."""
+        packed weights."""
         p = current_platform
         return (
             p.is_cuda()
             and p.has_device_capability(80)
             and not p.has_device_capability(110)
             and has_flashinfer_trtllm_fused_moe()
-            and (p.has_device_capability(100) or has_flashinfer_nvfp4_records_moe())
+            and (p.has_device_capability(100) or has_flashinfer_nvfp4_sm80_moe())
         )
 
     @staticmethod
@@ -315,7 +315,7 @@ class TrtLlmNvFp4ExpertsBase:
 
     @staticmethod
     def quantizes_static_input(moe_config: FusedMoEConfig) -> bool:
-        """Below SM100 the records quantize the BF16 input under the static
+        """Below SM100 the SM80 kernels quantize the BF16 input under the static
         global scale as they route it, in place of a separate quantization
         node. The NVFP4 oracle sizes the all2all payload from this too."""
         return moe_config.in_dtype == torch.bfloat16 and not (

@@ -43,7 +43,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     make_nvfp4_moe_quant_config,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-    prepare_nvfp4_moe_layer_for_fi_records,
+    prepare_nvfp4_moe_layer_for_fi_sm80,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
@@ -300,10 +300,10 @@ def test_flashinfer_cutedsl_fp4_moe(
         # With 16-bit activations the activation scales must go unused.
         a1_scale = torch.full((1,), 0.5 if w4a16 else 1.0, device="cuda")
         a2_scale = torch.full((1,), 0.5 if w4a16 else 1.0, device="cuda")
-        # Below SM100 FlashInfer runs on records.
+        # Below SM100 FlashInfer runs on packed weights.
         prepare = (
             partial(
-                prepare_nvfp4_moe_layer_for_fi_records,
+                prepare_nvfp4_moe_layer_for_fi_sm80,
                 NvFp4MoeBackend.FLASHINFER_CUTEDSL,
             )
             if _below_sm100()
@@ -331,7 +331,7 @@ def test_flashinfer_cutedsl_fp4_moe(
         )
         # I=192 must remain unpadded for gated experts. From SM100 on it
         # becomes 256 for non-gated experts and the hidden size a multiple of
-        # 256; records below SM100 take both as they are (multiples of 16).
+        # 256; the SM80 kernels below SM100 take both as they are (multiples of 16).
         # The reference below uses the checkpoint shapes.
         expected_n = (
             n if activation.is_gated or _below_sm100() else (n + 127) // 128 * 128
@@ -410,7 +410,7 @@ def test_flashinfer_cutedsl_fp4_moe(
             assert torch.equal(w1_alpha, alphas[0])
             assert torch.equal(w2_alpha, alphas[1])
         if _below_sm100():
-            # FlashInfer runs these on records, prepared at load in place of the
+            # FlashInfer runs these on packed weights, prepared at load in place of the
             # block scales, which hold the weights too: those are released.
             for name in ("w13_weight", "w2_weight"):
                 assert getattr(fake_layer, name).untyped_storage().nbytes() == 0
@@ -522,11 +522,11 @@ def test_flashinfer_cutedsl_fp4_moe(
 
 
 @pytest.mark.skipif(
-    not _below_sm100(), reason="FlashInfer runs W4A16 records below SM100"
+    not _below_sm100(), reason="FlashInfer runs W4A16 SM80 kernels below SM100"
 )
 @pytest.mark.parametrize("mode", ["layerwise", "direct"])
-def test_w4a16_records_refilled_in_place_on_reload(monkeypatch, mode):
-    from flashinfer.fused_moe import prepare_records_nvfp4_weights
+def test_w4a16_sm80_weights_refilled_in_place_on_reload(monkeypatch, mode):
+    from flashinfer.fused_moe import prepare_sm80_nvfp4_weights
 
     from vllm.model_executor.layers.quantization.base_config import (
         QuantizeMethodBase,
@@ -556,7 +556,7 @@ def test_w4a16_records_refilled_in_place_on_reload(monkeypatch, mode):
         routing_method=RoutingMethodType.TopK,
     )
     one = torch.ones(1, device="cuda")
-    # Records hold no global scales.
+    # The packed weights hold no global scales.
     ones = torch.ones(e, device="cuda")
     names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 
@@ -568,13 +568,13 @@ def test_w4a16_records_refilled_in_place_on_reload(monkeypatch, mode):
         w2_q, w2_scale, _ = _quantize_nvfp4_linear(w2)
         return dict(zip(names, (w1_q, w1_scale, w2_q, w2_scale)))
 
-    def records(weights: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
+    def packed_weights(weights: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
         w1_q, w1_scale, w2_q, w2_scale = weights.values()
         # FlashInfer's [up; gate] order.
         w1_q, w1_scale = (
             torch.cat([t[:, n:], t[:, :n]], dim=1) for t in (w1_q, w1_scale)
         )
-        prepared = prepare_records_nvfp4_weights(
+        prepared = prepare_sm80_nvfp4_weights(
             w1_q,
             w1_scale.view(torch.float8_e4m3fn),
             ones,
@@ -597,7 +597,7 @@ def test_w4a16_records_refilled_in_place_on_reload(monkeypatch, mode):
             raise NotImplementedError
 
         def process_weights_after_loading(self, layer):
-            prepared = prepare_nvfp4_moe_layer_for_fi_records(
+            prepared = prepare_nvfp4_moe_layer_for_fi_sm80(
                 NvFp4MoeBackend.FLASHINFER_CUTEDSL,
                 layer,
                 w13=layer.w13_weight,
@@ -642,12 +642,12 @@ def test_w4a16_records_refilled_in_place_on_reload(monkeypatch, mode):
     load(checkpoint(0))
     process_weights_after_loading(model, model_config, torch.device("cuda"))
     scales = ("w13_weight_scale", "w2_weight_scale")
-    # Captured CUDA graphs read the records at these addresses.
+    # Captured CUDA graphs read the packed weights at these addresses.
     addresses = [getattr(model, name).data_ptr() for name in scales]
     old = [getattr(model, name).clone() for name in scales]
 
     weights = checkpoint(1)
-    expected = records(weights)
+    expected = packed_weights(weights)
     start_reload(model)
     load(weights)
     finish_reload(model, model_config, torch.device("cuda"))
@@ -656,7 +656,7 @@ def test_w4a16_records_refilled_in_place_on_reload(monkeypatch, mode):
         new = getattr(model, name)
         assert new.data_ptr() == address
         assert torch.equal(new, want) and not torch.equal(new, prior)
-    # The records hold the weights too.
+    # The packed weights hold the weights too.
     for name in ("w13_weight", "w2_weight"):
         assert getattr(model, name).numel() == 0
 
