@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from typing import TYPE_CHECKING
 
 import torch
@@ -44,6 +45,14 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = init_logger(__name__)
+
+
+@functools.cache
+def _records_nvfp4_4over6():
+    """The 4over6 recipe of the NVFP4 records' activation quantizers."""
+    from flashinfer import NVFP44Over6Config
+
+    return NVFP44Over6Config(e4m3_max=448, err_mode="MAE")
 
 
 def is_valid_flashinfer_cutlass_fused_moe(
@@ -236,9 +245,25 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 dtype=torch.float32,
             )
 
+    @staticmethod
+    def quantizes_nvfp4_input(quant_config: FusedMoEQuantConfig) -> bool:
+        """Below SM100 the NVFP4 records quantize the 16-bit input as they
+        route it, with the 4over6 recipe, in place of a separate quantization
+        node. The NVFP4 oracle sizes the all2all payload from this too."""
+        return (
+            quant_config.quant_dtype == "nvfp4"
+            and not current_platform.has_device_capability(100)
+        )
+
+    @property
+    def _quantizes_nvfp4_input(self) -> bool:
+        return self.quantizes_nvfp4_input(self.quant_config)
+
     @property
     def expects_unquantized_inputs(self) -> bool:
-        return self.quant_config.use_fp8_w8a8 and self.quant_config.is_block_quantized
+        return (
+            self.quant_config.use_fp8_w8a8 and self.quant_config.is_block_quantized
+        ) or self._quantizes_nvfp4_input
 
     @staticmethod
     def is_supported_config(
@@ -383,7 +408,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         workspace2 = (0,)
         # For NVFP4, the output is stored in a packed int8 format,
         # so the actual hidden dim is 2x the size of K here.
-        output_shape = (M, K * 2 if self.quant_dtype == "nvfp4" else K)
+        packed = self.quant_dtype == "nvfp4" and not self.expects_unquantized_inputs
+        output_shape = (M, K * 2 if packed else K)
         # The workspace is determined by `aq`, since it comes after any
         # potential communication op and is involved in the expert computation.
         return (workspace1, workspace2, output_shape)
@@ -427,6 +453,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             swiglu_limit = self.gemm1_clamp_limit
         use_mxfp8_act_scaling = False
         use_w4_group_scaling = False
+        extra_kwargs: dict = {}
         # Select quantization metadata based on FP8 format/path
         if (
             self.quant_dtype == torch.float8_e4m3fn
@@ -474,6 +501,11 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             # FlashInfer API requires weight to be long for nvfp4
             fc1_expert_weights = w1.view(torch.long)
             fc2_expert_weights = w2.view(torch.long)
+            if self._quantizes_nvfp4_input:
+                # The records quantize both GEMM inputs with 4over6 (E4M3 max
+                # 448 keeps the checkpoint's global scales, 448 * 6 / amax).
+                assert a1q_scale is None and hidden_states.dtype == self.out_dtype
+                extra_kwargs["nvfp4_4over6"] = _records_nvfp4_4over6()
         elif self.quant_config.use_nvfp4_w4a16:
             # The weight scales alone (records and global per GEMM) keep the
             # activations 16-bit.
@@ -569,6 +601,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             use_deepseek_fp8_block_scale=self.use_deepseek_fp8_block_scale,
             use_mxfp8_act_scaling=use_mxfp8_act_scaling,
             use_w4_group_scaling=use_w4_group_scaling,
+            **extra_kwargs,
         )
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:

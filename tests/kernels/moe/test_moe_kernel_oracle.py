@@ -1259,3 +1259,34 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
             backend, experts_cls, torch.nn.Module(), *weights
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+@pytest.mark.parametrize("sm100", [False, True], ids=["sm8x", "sm100"])
+@pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "backend",
+    [NvFp4MoeBackend.FLASHINFER_TRTLLM, NvFp4MoeBackend.FLASHINFER_CUTLASS],
+    ids=lambda b: b.name,
+)
+def test_nvfp4_static_records_dispatch_unquantized(
+    backend, in_dtype, sm100, monkeypatch
+):
+    """Below SM100 the records quantize the static NVFP4 input themselves, so
+    all2all must carry it 16-bit, by the same test the experts use."""
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda capability: sm100
+    )
+    captured: dict = {}
+
+    def fake_make_moe_kernel(*args, prepare_finalize_kwargs, **kwargs):
+        captured.update(prepare_finalize_kwargs)
+
+    monkeypatch.setattr(nvfp4_oracle, "make_moe_kernel", fake_make_moe_kernel)
+    moe_config = make_dummy_moe_config(in_dtype=in_dtype)
+    quant_config = SimpleNamespace(quant_dtype="nvfp4", use_nvfp4_w4a16=False)
+    for experts_cls in nvfp4_oracle.backend_to_kernel_cls(backend):
+        make_nvfp4_moe_kernel(quant_config, moe_config, experts_cls, backend)
+        unquantized = not sm100 and (
+            backend == NvFp4MoeBackend.FLASHINFER_CUTLASS or in_dtype == torch.bfloat16
+        )
+        assert captured["input_dtype"] == (in_dtype if unquantized else None)
