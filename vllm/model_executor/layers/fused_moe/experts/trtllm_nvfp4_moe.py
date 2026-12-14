@@ -40,6 +40,7 @@ from vllm.model_executor.utils import is_weights_pre_processed, replace_paramete
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_nvfp4_4over6_from_env,
+    has_flashinfer_nvfp4_moe_sm90,
     has_flashinfer_nvfp4_sm80_moe,
     has_flashinfer_trtllm_fused_moe,
 )
@@ -74,16 +75,31 @@ class TrtLlmNvFp4ExpertsBase:
             return False, "SWIGLUSTEP requires per-tensor NVFP4 activation scales"
         if (
             activation_key == kNvfp4Dynamic
-            and not current_platform.has_device_capability(100)
+            and not current_platform.has_device_capability(90)
             and flashinfer_nvfp4_4over6_from_env()
         ):
             # The SM80 kernels apply 4over6 to per-token activations only.
             return False, (
-                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM90"
             )
-        return mk.FusedMoEExperts.is_supported_config(
+        supported, reason = mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
+        if (
+            supported
+            and current_platform.is_device_capability(90)
+            and not has_flashinfer_nvfp4_moe_sm90(
+                "trtllm",
+                activation_to_flashinfer_int(moe_config.activation),
+                per_token=activation_key == kNvfp4DynamicToken,
+            )
+        ):
+            # SM90 runs these tuples natively (wgmma), not on packed weights
+            return False, (
+                "FlashInfer's SM90 TRT-LLM kernels do not run "
+                f"{moe_config.activation} with these NVFP4 activation scales"
+            )
+        return supported, reason
 
     def __init__(
         self,
@@ -193,9 +209,9 @@ class TrtLlmNvFp4ExpertsBase:
         w1_scale = self.quant_config.w1_scale
         w2_scale = self.quant_config.w2_scale
         assert w1_scale is not None and w2_scale is not None
-        # Below SM100 they are packed weights (prepare_sm80_nvfp4_weights); the
-        # SM100 kernels read E4M3 bytes.
-        if not current_platform.has_device_capability(100):
+        # Below SM90 they are packed weights (prepare_sm80_nvfp4_weights); the
+        # SM90 and SM100 kernels read E4M3 bytes.
+        if not current_platform.has_device_capability(90):
             return w1_scale, w2_scale
         return w1_scale.view(torch.float8_e4m3fn), w2_scale.view(torch.float8_e4m3fn)
 
@@ -252,21 +268,28 @@ class TrtLlmNvFp4ExpertsBase:
             replace_parameter(layer, "gemm1_alpha", self.gemm1_alpha)
             self.gemm1_alpha = layer.gemm1_alpha
 
-        # Below SM100 the packed weights hold the weights too.
-        if not current_platform.has_device_capability(100):
+        # Below SM90 the packed weights hold the weights too.
+        if not current_platform.has_device_capability(90):
             self._weight_shapes = release_nvfp4_sm80_weights(layer)
 
     @staticmethod
     def _supports_current_device() -> bool:
-        """Supports SM80 to SM10x; below SM100 FlashInfer runs the MoE on
-        packed weights."""
+        """Supports SM80 to SM10x; below SM90 FlashInfer runs the MoE on packed
+        weights, and SM90 on its wgmma kernels (SM100's weights)."""
         p = current_platform
         return (
             p.is_cuda()
             and p.has_device_capability(80)
             and not p.has_device_capability(110)
             and has_flashinfer_trtllm_fused_moe()
-            and (p.has_device_capability(100) or has_flashinfer_nvfp4_sm80_moe())
+            and (
+                p.has_device_capability(100)
+                or (
+                    has_flashinfer_nvfp4_moe_sm90("trtllm")
+                    if p.has_device_capability(90)
+                    else has_flashinfer_nvfp4_sm80_moe()
+                )
+            )
         )
 
     @staticmethod
@@ -315,11 +338,11 @@ class TrtLlmNvFp4ExpertsBase:
 
     @staticmethod
     def quantizes_static_input(moe_config: FusedMoEConfig) -> bool:
-        """Below SM100 the SM80 kernels quantize the BF16 input under the static
+        """Below SM90 the SM80 kernels quantize the BF16 input under the static
         global scale as they route it, in place of a separate quantization
         node. The NVFP4 oracle sizes the all2all payload from this too."""
         return moe_config.in_dtype == torch.bfloat16 and not (
-            current_platform.has_device_capability(100)
+            current_platform.has_device_capability(90)
         )
 
     @property

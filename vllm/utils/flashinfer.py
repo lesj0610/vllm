@@ -793,7 +793,7 @@ def _has_flashinfer_sm80_moe(fmt: str, runners: tuple[str, ...]) -> bool:
 @functools.cache
 def has_flashinfer_nvfp4_sm80_moe() -> bool:
     """Return `True` if FlashInfer can prepare and run its SM80 NVFP4 MoE, which
-    run the NVFP4 MoE below SM100."""
+    run the NVFP4 MoE below SM90."""
     return _has_flashinfer_sm80_moe("nvfp4", ("Sm80Nvfp4Runner", "Sm80Nvfp4Bf16Runner"))
 
 
@@ -813,14 +813,16 @@ def flashinfer_nvfp4_4over6_from_env() -> bool:
 @functools.cache
 def has_flashinfer_mxfp4_sm80_moe() -> bool:
     """Return `True` if FlashInfer can prepare and run its SM80 MXFP4 MoE, which
-    run the MXFP4 MoE below SM100 (but SM90's W4A16)."""
+    run the MXFP4 MoE below SM90."""
     return _has_flashinfer_sm80_moe("mxfp4", ("Sm80Mxfp4Runner",))
 
 
-@functools.cache
-def has_flashinfer_fp4_moe_sm90() -> bool:
-    """Return `True` if FlashInfer runs the TRT-LLM MXFP4 x BF16 MoE (SwiGLU) on SM90
-    (wgmma), on SM100's weights."""
+def _flashinfer_sm90_fp4_moe_supports(
+    entry: str, activation_type: int | None, per_token: bool, w4a16: bool
+) -> bool:
+    """Return `True` if FlashInfer's SM90 driver runs this FP4 MoE tuple of `entry`
+    ("trtllm", "cutlass" or "cute_dsl") on wgmma, on SM100's weights. `None` is
+    SwiGLU."""
     if not has_flashinfer_moe():
         return False
     supports = getattr(
@@ -828,17 +830,44 @@ def has_flashinfer_fp4_moe_sm90() -> bool:
         "sm90_fp4_moe_supports",
         None,
     )
-    # Earlier FlashInfer drivers take no `w4a16` and run no MXFP4 x BF16
+    # Earlier FlashInfer drivers take no `w4a16`, and run no FP4 MoE on SM90's weights
     if supports is None or "w4a16" not in inspect.signature(supports).parameters:
         return False
     from flashinfer.fused_moe.core import ActivationType
 
     return supports(
-        "trtllm",
-        per_token=False,
-        activation_type=ActivationType.Swiglu,
-        w4a16=True,
+        entry,
+        per_token=per_token,
+        activation_type=(
+            ActivationType.Swiglu if activation_type is None else activation_type
+        ),
+        w4a16=w4a16,
     )
+
+
+@functools.cache
+def has_flashinfer_fp4_moe_sm90() -> bool:
+    """Return `True` if FlashInfer runs the TRT-LLM MXFP4 x BF16 MoE (SwiGLU) on SM90
+    (wgmma), on SM100's weights."""
+    return _flashinfer_sm90_fp4_moe_supports("trtllm", None, False, True)
+
+
+@functools.cache
+def has_flashinfer_nvfp4_moe_sm90(
+    entry: str,
+    activation_type: int | None = None,
+    *,
+    per_token: bool = False,
+    w4a16: bool = False,
+) -> bool:
+    """Return `True` if FlashInfer runs this NVFP4 MoE tuple of `entry` ("trtllm",
+    "cutlass" or "cute_dsl") on SM90 (wgmma), on SM100's weights: NVFP4 x NVFP4
+    (per-tensor or per-token activation scales), or NVFP4 x BF16 with `w4a16`.
+    `activation_type` is FlashInfer's `ActivationType` (`None`: SwiGLU)."""
+    if w4a16 and entry == "trtllm":
+        # TRT-LLM's SM90 W4A16 tuple is its MXFP4 weights, not NVFP4's
+        return False
+    return _flashinfer_sm90_fp4_moe_supports(entry, activation_type, per_token, w4a16)
 
 
 @functools.cache

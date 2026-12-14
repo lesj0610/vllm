@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     release_nvfp4_sm80_weights,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+    activation_to_flashinfer_int,
     activation_to_flashinfer_type,
     swap_w13_to_w31,
 )
@@ -37,6 +38,7 @@ from vllm.utils.flashinfer import (
     flashinfer_cutlass_fused_moe,
     has_flashinfer_cutlass_fused_moe,
     has_flashinfer_mxfp4_sm80_moe,
+    has_flashinfer_nvfp4_moe_sm90,
     has_flashinfer_nvfp4_sm80_moe,
 )
 
@@ -174,11 +176,15 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         if self.quant_config.use_nvfp4_w4a4:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
-        # Below SM100 the FP4 packed weights hold the weights too (MXFP4's, with their
-        # global scales as the alphas, are all but SM90's W4A16).
-        if not current_platform.has_device_capability(100) and (
+        # The FP4 packed weights hold the weights too: NVFP4's below SM90, and below
+        # SM100 MXFP4's, with their global scales as the alphas (all but SM90's W4A16).
+        if (
             self.weight_quant_dtype == "nvfp4"
-            or (self.weight_quant_dtype == "mxfp4" and self.g1_alphas is not None)
+            and not current_platform.has_device_capability(90)
+        ) or (
+            self.weight_quant_dtype == "mxfp4"
+            and self.g1_alphas is not None
+            and not current_platform.has_device_capability(100)
         ):
             self._weight_shapes = release_nvfp4_sm80_weights(layer)
 
@@ -238,14 +244,13 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def quantizes_nvfp4_input(quant_config: FusedMoEQuantConfig) -> bool:
-        """Below SM100 the SM80 NVFP4 kernels quantize the 16-bit input as they
+        """Below SM90 the SM80 NVFP4 kernels quantize the 16-bit input as they
         route it, in place of a separate quantization node. Like the GEMM2
         input's, their recipe follows FlashInfer's FLASHINFER_NVFP4_4OVER6*
         environment. The NVFP4 oracle sizes the all2all payload from this
         too."""
-        return (
-            quant_config.quant_dtype == "nvfp4"
-            and not current_platform.has_device_capability(100)
+        return quant_config.quant_dtype == "nvfp4" and not (
+            current_platform.has_device_capability(90)
         )
 
     @property
@@ -272,9 +277,25 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             (kMxfp4Static, None),
         ] and (moe_config.in_dtype != torch.bfloat16):
             return False, f"FP4 W4A16 does not support {moe_config.in_dtype}"
-        return mk.FusedMoEExperts.is_supported_config(
+        supported, reason = mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
+        if (
+            supported
+            and weight_key == kNvfp4Static
+            and current_platform.is_device_capability(90)
+            and not has_flashinfer_nvfp4_moe_sm90(
+                "cutlass",
+                activation_to_flashinfer_int(moe_config.activation),
+                w4a16=activation_key is None,
+            )
+        ):
+            # SM90 runs these tuples natively (wgmma), not on packed weights
+            return False, (
+                f"FlashInfer's SM90 CUTLASS kernels do not run {moe_config.activation} "
+                "with these NVFP4 activation scales"
+            )
+        return supported, reason
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -300,9 +321,17 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         scheme = (weight_key, activation_key)
         if not p.has_device_capability(100):
             # FlashInfer runs the FP4 MoE below SM100 on packed weights, which its
-            # install must provide (but for SM90's native MXFP4 W4A16).
+            # install must provide (but for SM90's native NVFP4 and MXFP4 W4A16).
+            # SM90's MXFP4 x MXFP8 wgmma kernels take no biases, which this MXFP4
+            # backend's models (gpt-oss) all have: SM90 does not run it.
             if scheme in [(kNvfp4Static, kNvfp4Dynamic), (kNvfp4Static, None)]:
+                if p.has_device_capability(90):
+                    return has_flashinfer_nvfp4_moe_sm90(
+                        "cutlass", w4a16=activation_key is None
+                    )
                 return has_flashinfer_nvfp4_sm80_moe()
+            if scheme == (kMxfp4Static, kMxfp8Dynamic) and p.has_device_capability(90):
+                return False
             if scheme == (kMxfp4Static, kMxfp8Dynamic) or (
                 scheme == (kMxfp4Static, None) and not p.has_device_capability(90)
             ):
@@ -323,7 +352,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 scheme == (kFp8Static128BlockSym, kFp8Dynamic128Sym)
                 and p.is_device_capability(90)
             )
-            # nvfp4 and wmxfp4amxfp8 on 8.0+ (software kernels below 10.0)
+            # nvfp4 and wmxfp4amxfp8 on 8.0+ (software kernels below 9.0; native
+            # from 9.0 for nvfp4 and from 10.0 for wmxfp4amxfp8)
             or scheme in [(kNvfp4Static, kNvfp4Dynamic), (kMxfp4Static, kMxfp8Dynamic)]
             # nvfp4 and wmxfp4 w4a16 below 10.0 (software kernels but wmxfp4a16
             # on 9.0)
@@ -469,17 +499,17 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             )
             # Flashinfer CUTLASS kernel takes scalar global scales,
             # min because inv_scale.
-            # Below SM100 they are packed weights (prepare_sm80_nvfp4_weights); the
-            # SM100 kernels read them as int32.
+            # Below SM90 they are packed weights (prepare_sm80_nvfp4_weights); the
+            # SM90 and SM100 kernels read them as int32.
             w1_scale, w2_scale = (
                 s.view(torch.int32) if s.dtype == torch.float8_e4m3fn else s
                 for s in (self.w1_scale, self.w2_scale)
             )
             # The activation global scales repeat one value for every expert.
-            # Below SM100 FlashInfer takes them as scalars to restore each input
+            # Below SM90 FlashInfer takes them as scalars to restore each input
             # token once, rather than each of its expert rows.
             a1_gscale, a2_gscale = self.a1_gscale, self.a2_gscale
-            if not current_platform.has_device_capability(100):
+            if not current_platform.has_device_capability(90):
                 assert a1_gscale is not None and a2_gscale is not None
                 a1_gscale, a2_gscale = a1_gscale[0], a2_gscale[0]
             quant_scales = [
@@ -543,8 +573,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 a1q_scale = None
                 use_w4_group_scaling = True
             if self.g1_alphas is not None:
-                # Packed weights (below SM100 but SM90's W4A16): the global scales are
-                # the alphas.
+                # Packed weights (below SM90): the global scales are the alphas.
                 quant_scales = [
                     self.w1_scale,
                     self.g1_alphas,

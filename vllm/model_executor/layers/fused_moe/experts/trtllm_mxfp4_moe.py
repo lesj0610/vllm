@@ -423,7 +423,7 @@ class TrtLlmMxfp4ExpertsMonolithic(
             gemm2_weights_scale=self.w2_scale,
             gemm2_bias=self.w2_bias,
             output1_scale_scalar=None,
-            # The packed weights' global scales below SM100, else None.
+            # The packed weights' global scales below SM90, else None.
             output1_scale_gate_scalar=self.quant_config.g1_alphas,
             output2_scale_scalar=self.quant_config.g2_alphas,
             num_experts=global_num_experts,
@@ -560,7 +560,7 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
             gemm2_weights_scale=self.w2_scale,
             gemm2_bias=self.w2_bias,
             output1_scale_scalar=None,
-            # The packed weights' global scales below SM100, else None.
+            # The packed weights' global scales below SM90, else None.
             output1_scale_gate_scalar=self.quant_config.g1_alphas,
             output2_scale_scalar=self.quant_config.g2_alphas,
             num_experts=global_num_experts,

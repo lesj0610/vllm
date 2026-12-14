@@ -587,7 +587,7 @@ def prepare_nvfp4_moe_layer_for_fi_sm80(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """Prepare the FlashInfer TRT-LLM, CUTLASS and CuteDSL NVFP4 MoE below SM100.
+    """Prepare the FlashInfer TRT-LLM, CUTLASS and CuteDSL NVFP4 MoE below SM90.
 
     FlashInfer runs them there on packed weights, which hold the codes and block
     scales together and are returned in the block-scale slots. The experts
@@ -649,7 +649,7 @@ def prepare_nvfp4_moe_layer_for_fi_sm80(
 def release_nvfp4_sm80_weights(
     layer: torch.nn.Module,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Release the weights the packed weights hold too (FlashInfer below SM100), and
+    """Release the weights the packed weights hold too (FlashInfer below SM90), and
     return meta tensors of their shapes, all FlashInfer then reads of them."""
     shapes = []
     for name in ("w13_weight", "w2_weight"):

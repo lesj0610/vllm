@@ -86,13 +86,14 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
 
 def runs_on_sm80_kernels(backend: NvFp4MoeBackend) -> bool:
     """Whether FlashInfer runs the backend on packed weights (software kernels): below
-    SM100. The packed weights hold the weights too, so its experts release them
+    SM90. SM90 and above run SM100's weights as they are (wgmma on SM90). The packed
+    weights hold the weights too, so its experts release them
     (`release_nvfp4_sm80_weights`), which direct reload cannot allow."""
     return backend in (
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
         NvFp4MoeBackend.FLASHINFER_CUTLASS,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
-    ) and not current_platform.has_device_capability(100)
+    ) and not current_platform.has_device_capability(90)
 
 
 def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
@@ -406,7 +407,7 @@ def convert_to_nvfp4_moe_kernel_format(
         a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
         a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
     if runs_on_sm80_kernels(nvfp4_backend):
-        # Below SM100 FlashInfer runs these on packed weights.
+        # Below SM90 FlashInfer runs these on packed weights.
         assert a13_scale is not None and a2_scale is not None
         (
             w13,
@@ -617,7 +618,7 @@ def make_nvfp4_moe_quant_config(
     use_a16: bool = False,
 ) -> FusedMoEQuantConfig:
     use_a16 = _use_a16(backend, use_a16)
-    # Packed weights prepared below SM100 (prepare_sm80_nvfp4_weights) are read
+    # Packed weights prepared below SM90 (prepare_sm80_nvfp4_weights) are read
     # as is.
     if (
         backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL

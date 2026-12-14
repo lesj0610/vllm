@@ -409,17 +409,15 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
 
 def _runs_on_sm80_kernels(backend: Mxfp4MoeBackend) -> bool:
     """Whether FlashInfer runs the backend on packed weights (software kernels): below
-    SM100, but for SM90's CUTLASS W4A16 and TRT-LLM, which keep SM100's native
-    weights."""
-    p = current_platform
-    if p.has_device_capability(100):
-        return False
-    if (
-        backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16
+    SM90. SM90 and above run SM100's native weights (wgmma on SM90)."""
+    return not current_platform.has_device_capability(90) and (
+        backend
+        in (
+            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        )
         or backend in TRTLLM_BACKENDS
-    ):
-        return not p.has_device_capability(90)
-    return backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8
+    )
 
 
 def releases_checkpoint_weights(backend: Mxfp4MoeBackend) -> bool:
@@ -1922,7 +1920,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         )
     if _runs_on_sm80_kernels(mxfp4_backend):
         # FlashInfer's packed weights of the checkpoint weights replace the experts'
-        # own layouts below SM100 (`_prepare_mxfp4_sm80_weights`).
+        # own layouts below SM90 (`_prepare_mxfp4_sm80_weights`).
         # w13 rows are gate (w1), then up (w3): up, then gate.
         def up_gate(t: torch.Tensor) -> torch.Tensor:
             return t.data.roll(w2_weight.shape[2] * 2, 1)

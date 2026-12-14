@@ -37,6 +37,7 @@ from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_nvfp4,
     flashinfer_nvfp4_4over6_from_env,
     has_flashinfer_cutedsl_moe_nvfp4,
+    has_flashinfer_nvfp4_moe_sm90,
     has_flashinfer_nvfp4_sm80_moe,
 )
 
@@ -94,11 +95,18 @@ def _flashinfer_activation_kwargs(
 
 
 def _below_sm100() -> bool:
-    """From SM80 to SM90, FlashInfer runs the layer on its SM80 kernels."""
+    """From SM80 to SM90, FlashInfer runs the layer on its SM80 kernels (SM90's on
+    wgmma, whose W4A4 runs fewer tuples)."""
     p = current_platform
     return (
         p.is_cuda() and p.has_device_capability(80) and not p.has_device_capability(100)
     )
+
+
+def _packed_weights() -> bool:
+    """From SM80 to SM89, FlashInfer runs the layer on packed weights; SM90 and
+    above run SM100's weights as they are."""
+    return _below_sm100() and not current_platform.has_device_capability(90)
 
 
 class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
@@ -158,8 +166,8 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         if not self.w4a16:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
-        # Below SM100 the packed weights hold the weights too.
-        if _below_sm100():
+        # Below SM90 the packed weights hold the weights too.
+        if _packed_weights():
             self._weight_shapes = release_nvfp4_sm80_weights(layer)
         self._localized_kwargs = {}
         res = get_localized_resources()
@@ -224,7 +232,11 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             p.is_cuda()
             and (
                 p.is_device_capability_family(100)
-                or (_below_sm100() and has_flashinfer_nvfp4_sm80_moe())
+                or (
+                    p.is_device_capability(90)
+                    and has_flashinfer_nvfp4_moe_sm90("cute_dsl")
+                )
+                or (_packed_weights() and has_flashinfer_nvfp4_sm80_moe())
             )
             and has_flashinfer_cutedsl_moe_nvfp4()
         )
@@ -237,7 +249,8 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        # W4A16 (below SM100, on packed weights) is verified with BF16 only.
+        # W4A16 (below SM100, on packed weights or SM90's native ones) is verified
+        # with BF16 only.
         if (
             _below_sm100()
             and activation_key is None
@@ -245,17 +258,33 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         ):
             return False, f"kernel does not support W4A16 in {moe_config.in_dtype}"
         if (
-            _below_sm100()
+            _packed_weights()
             and activation_key == kNvfp4Dynamic
             and flashinfer_nvfp4_4over6_from_env()
         ):
             # The SM80 kernels apply 4over6 to per-token activations only.
             return False, (
-                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM90"
             )
-        return mk.FusedMoEExperts.is_supported_config(
+        supported, reason = mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
+        if (
+            supported
+            and current_platform.is_device_capability(90)
+            and not has_flashinfer_nvfp4_moe_sm90(
+                "cute_dsl",
+                activation_to_flashinfer_int(moe_config.activation),
+                per_token=activation_key == kNvfp4DynamicToken,
+                w4a16=activation_key is None,
+            )
+        ):
+            # SM90 runs these tuples natively (wgmma), not on packed weights
+            return False, (
+                "FlashInfer's SM90 CuTe DSL kernels do not run "
+                f"{moe_config.activation} with these NVFP4 activation scales"
+            )
+        return supported, reason
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -270,7 +299,7 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             (kNvfp4Static, kNvfp4Dynamic),
             (kNvfp4Static, kNvfp4DynamicToken),
         ]
-        if _below_sm100():  # W4A16 on packed weights
+        if _below_sm100():  # W4A16 on packed weights or SM90's native ones
             SUPPORTED_W_A.append((kNvfp4Static, None))
         return (weight_key, activation_key) in SUPPORTED_W_A
 
