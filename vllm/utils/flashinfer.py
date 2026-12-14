@@ -794,7 +794,7 @@ def _has_flashinfer_sm80_moe(fmt: str, runners: tuple[str, ...]) -> bool:
 def has_flashinfer_nvfp4_sm80_moe() -> bool:
     """Return `True` if FlashInfer can prepare and run its SM80 NVFP4 MoE, which
     run the NVFP4 MoE below SM100."""
-    return _has_flashinfer_sm80_moe("nvfp4", ("Sm80Nvfp4Runner", "Sm80Nvfp4Bf16Runner"))
+    return _has_flashinfer_sm80_moe("nvfp4", ("SM80Nvfp4Runner", "SM80Nvfp4Bf16Runner"))
 
 
 def flashinfer_nvfp4_4over6_from_env() -> bool:
@@ -814,7 +814,7 @@ def flashinfer_nvfp4_4over6_from_env() -> bool:
 def has_flashinfer_mxfp4_sm80_moe() -> bool:
     """Return `True` if FlashInfer can prepare and run its SM80 MXFP4 MoE, which
     run the MXFP4 MoE below SM100 (but SM90's W4A16)."""
-    return _has_flashinfer_sm80_moe("mxfp4", ("Sm80Mxfp4Runner",))
+    return _has_flashinfer_sm80_moe("mxfp4", ("SM80Mxfp4Runner",))
 
 
 @functools.cache
