@@ -694,19 +694,10 @@ def has_flashinfer_bf16_fp4() -> bool:
 
 @functools.cache
 def has_flashinfer_sm89_fp4_dense() -> bool:
-    """Return `True` if FlashInfer has the SM89 NVFP4 dense GEMMs that quantize
-    the activation themselves (FP16 in the dense prep, BF16 to W4A8)."""
+    """Return `True` if FlashInfer has the SM8x NVFP4 dense GEMM that quantizes
+    the activation in its prep."""
     sm8x = _get_submodule("flashinfer.gemm.fp4_dense_sm8x")
-    sm89 = _get_submodule("flashinfer.gemm.fp4_dense_sm89")
-    return (
-        sm8x is not None
-        and hasattr(sm8x, "sm8x_mm_fp4_quantize_a")
-        and sm89 is not None
-        and all(
-            hasattr(sm89, name)
-            for name in ("sm89_prepare_fp4_weights", "sm89_mm_fp4_quantize_a_fp8")
-        )
-    )
+    return sm8x is not None and hasattr(sm8x, "sm8x_mm_fp4_quantize_a")
 
 
 @functools.cache
@@ -1263,44 +1254,6 @@ if has_flashinfer():
     )
     flashinfer_sm8x_mm_fp4_quantize_a = eager_bypass_custom_op(
         "flashinfer_sm8x_mm_fp4_quantize_a", _flashinfer_sm8x_mm_fp4_quantize_a
-    )
-
-    def _flashinfer_sm89_mm_fp4_quantize_a_fp8(
-        x: torch.Tensor,
-        global_scale: torch.Tensor,
-        w: torch.Tensor,
-        w_sf: torch.Tensor,
-        alpha: torch.Tensor,
-        n: int,
-        k: int,
-    ) -> torch.Tensor:
-        from flashinfer.gemm.fp4_dense_sm89 import (
-            Sm89Fp4Weight,
-            sm89_mm_fp4_quantize_a_fp8,
-        )
-
-        return sm89_mm_fp4_quantize_a_fp8(
-            x, global_scale, Sm89Fp4Weight(w, w_sf, n, k), alpha
-        )
-
-    def _flashinfer_sm89_mm_fp4_quantize_a_fp8_fake(
-        x: torch.Tensor,
-        global_scale: torch.Tensor,
-        w: torch.Tensor,
-        w_sf: torch.Tensor,
-        alpha: torch.Tensor,
-        n: int,
-        k: int,
-    ) -> torch.Tensor:
-        return x.new_empty((x.shape[0], n), dtype=torch.bfloat16)
-
-    direct_register_custom_op(
-        op_name="flashinfer_sm89_mm_fp4_quantize_a_fp8",
-        op_func=_flashinfer_sm89_mm_fp4_quantize_a_fp8,
-        fake_impl=_flashinfer_sm89_mm_fp4_quantize_a_fp8_fake,
-    )
-    flashinfer_sm89_mm_fp4_quantize_a_fp8 = eager_bypass_custom_op(
-        "flashinfer_sm89_mm_fp4_quantize_a_fp8", _flashinfer_sm89_mm_fp4_quantize_a_fp8
     )
 
     def _flashinfer_mxfp4_quantize(

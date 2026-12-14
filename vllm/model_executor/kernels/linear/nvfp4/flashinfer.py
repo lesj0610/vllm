@@ -3,7 +3,6 @@
 
 import torch
 
-import vllm.envs as envs
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -264,12 +263,10 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
 
 
 class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
-    """NVFP4 GEMM on SM89 via FlashInfer's dense kernels that quantize the
-    activation themselves: FP16 (and BF16 under a 4over6 recipe) in the dense
-    prep, whose FP16 GEMM sums each k128 in FP16; BF16 to W4A8, the activation
-    as FP8 E4M3 under its NVFP4 block scales in the GEMM's prologue. The
-    activation recipe is FlashInfer's FLASHINFER_NVFP4_4OVER6* environment, read
-    once at load. Layers of a shape these kernels do not take run the CUTLASS
+    """NVFP4 GEMM on SM89 via FlashInfer's dense kernel that quantizes the FP16
+    or BF16 activation in its prep and sums each k128 in FP16. The activation
+    recipe is FlashInfer's FLASHINFER_NVFP4_4OVER6* environment, read once at
+    load. Layers of a shape this kernel does not take run the CUTLASS
     wrapper."""
 
     def input_quant_key(self) -> QuantKey | None:
@@ -302,36 +299,6 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
         n, k = layer.weight.shape[0], 2 * layer.weight.shape[1]
         dtype = getattr(layer, "params_dtype", torch.get_default_dtype())
         nvfp4_4over6_config = current_nvfp4_4over6_config()
-        # W4A8 runs the NVFP4 activation as FP8, which strict mode forbids.
-        if (
-            dtype == torch.bfloat16
-            and nvfp4_4over6_config is None
-            and not envs.VLLM_STRICT_QUANT_SCHEME
-            and n % 128 == 0
-            and k % 64 == 0
-        ):
-            from flashinfer.gemm.fp4_dense_sm89 import sm89_prepare_fp4_weights
-
-            weight = sm89_prepare_fp4_weights(
-                layer.weight.data.t(), swizzle_blockscale(layer.weight_scale.data)
-            )
-            replace_parameter(layer, "weight", weight.w)
-            replace_parameter(layer, "weight_scale", weight.w_sf)
-            # W4A8 encodes with 448 * 448 / amax (element max 448, not 6).
-            replace_parameter(
-                layer,
-                "input_global_scale_inv",
-                layer.input_global_scale_inv.data * (448.0 / 6.0),
-            )
-            replace_parameter(layer, "alpha", layer.alpha.data * (6.0 / 448.0))
-            logger.warning_once(
-                "FlashInfer SM89 NVFP4 GEMM runs BF16 NVFP4 activations as FP8 "
-                "(W4A8). Set VLLM_STRICT_QUANT_SCHEME=1 to keep them NVFP4."
-            )
-            layer.flashinfer_sm89_gemm = "quantize_a_fp8"
-            layer.flashinfer_sm89_nk = (n, k)
-            return
-
         super().process_weights_after_loading(layer)
         if dtype not in (torch.float16, torch.bfloat16) or n % 32 or k % 32:
             logger.warning_once(
@@ -367,31 +334,18 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
             return super().apply_weights(layer, x, bias)
         assert isinstance(x, torch.Tensor)
 
-        from vllm.utils.flashinfer import (
-            flashinfer_sm8x_mm_fp4_quantize_a,
-            flashinfer_sm89_mm_fp4_quantize_a_fp8,
-        )
+        from vllm.utils.flashinfer import flashinfer_sm8x_mm_fp4_quantize_a
 
         output_size = layer.output_size_per_partition
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
-        if gemm == "quantize_a_fp8":
-            out = flashinfer_sm89_mm_fp4_quantize_a_fp8(
-                x_2d,
-                layer.input_global_scale_inv,
-                layer.weight,
-                layer.weight_scale,
-                layer.alpha,
-                *layer.flashinfer_sm89_nk,
-            )
-        else:
-            out = flashinfer_sm8x_mm_fp4_quantize_a(
-                x_2d,
-                layer.input_global_scale_inv,
-                layer.weight.t(),
-                layer.weight_scale,
-                layer.alpha,
-                layer.flashinfer_nvfp4_4over6_code,
-            )
+        out = flashinfer_sm8x_mm_fp4_quantize_a(
+            x_2d,
+            layer.input_global_scale_inv,
+            layer.weight.t(),
+            layer.weight_scale,
+            layer.alpha,
+            layer.flashinfer_nvfp4_4over6_code,
+        )
         out = slice_nvfp4_output(out, output_size)
         if bias is not None:
             out = out + bias
