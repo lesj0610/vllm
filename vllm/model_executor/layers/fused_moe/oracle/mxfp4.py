@@ -409,13 +409,17 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
 
 def _runs_on_sm80_kernels(backend: Mxfp4MoeBackend) -> bool:
     """Whether FlashInfer runs the backend on packed weights (software kernels): below
-    SM100, but for SM90's CUTLASS W4A16, which keeps its native kernels."""
+    SM100, but for SM90's CUTLASS W4A16 and TRT-LLM, which keep SM100's native
+    weights."""
     p = current_platform
     if p.has_device_capability(100):
         return False
-    if backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16:
+    if (
+        backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16
+        or backend in TRTLLM_BACKENDS
+    ):
         return not p.has_device_capability(90)
-    return backend in (*TRTLLM_BACKENDS, Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8)
+    return backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8
 
 
 def releases_checkpoint_weights(backend: Mxfp4MoeBackend) -> bool:
@@ -468,8 +472,8 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.TRITON,
         )
     elif current_platform.is_cuda() and current_platform.is_device_capability(90):
-        # SM90 runs the FlashInfer TRT-LLM backends on packed weights (software
-        # kernels): TRITON, which gpt-oss is served on, stays ahead of them.
+        # SM90 runs the FlashInfer TRT-LLM backends on its wgmma kernels:
+        # TRITON, which gpt-oss is served on, stays ahead of them.
         for backend in TRTLLM_BACKENDS:
             _AVAILABLE_BACKENDS.remove(backend)
         i = _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.TRITON) + 1
