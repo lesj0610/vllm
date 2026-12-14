@@ -33,7 +33,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     has_flashinfer,
-    has_flashinfer_fp4_moe_sm90,
     has_flashinfer_mxfp4_sm80_moe,
 )
 
@@ -259,14 +258,13 @@ class TrtLlmMxfp4ExpertsBase:
 
     @staticmethod
     def _supports_current_device() -> bool:
-        """Supports SM100, SM90 on FlashInfer's wgmma kernels (SM100's weights) and, on
-        its SM80 kernels, SM80 to SM89."""
+        """Supports SM100 and, on FlashInfer's SM80 kernels, SM80 to SM89. FlashInfer
+        has no SM90 TRT-LLM MXFP4 path."""
         p = current_platform
         return (
             p.is_cuda()
             and (
                 p.is_device_capability_family(100)
-                or (p.is_device_capability(90) and has_flashinfer_fp4_moe_sm90())
                 or (
                     p.has_device_capability(80)
                     and not p.has_device_capability(90)

@@ -271,6 +271,14 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        if (
+            weight_key == kNvfp4Static
+            and activation_key is None
+            and current_platform.is_device_capability(90)
+        ):
+            return False, (
+                "FlashInfer has no SM90 W4A16 path (NVFP4 weights, BF16 activations)"
+            )
         # FP4 W4A16 is verified with BF16 only (MXFP4's apply asserts it).
         if (weight_key, activation_key) in [
             (kNvfp4Static, None),
@@ -287,7 +295,6 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             and not has_flashinfer_nvfp4_moe_sm90(
                 "cutlass",
                 activation_to_flashinfer_int(moe_config.activation),
-                w4a16=activation_key is None,
             )
         ):
             # SM90 runs these tuples natively (wgmma), not on packed weights
@@ -321,13 +328,15 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         scheme = (weight_key, activation_key)
         if not p.has_device_capability(100):
             # FlashInfer runs the FP4 MoE below SM100 on packed weights, which its
-            # install must provide (but for SM90's native NVFP4 and MXFP4 W4A16).
+            # install must provide (but for SM90's native NVFP4 x NVFP4: SM90 has no
+            # W4A16).
             # SM90's MXFP4 x MXFP8 wgmma kernels take no biases, which this MXFP4
             # backend's models (gpt-oss) all have: SM90 does not run it.
             if scheme in [(kNvfp4Static, kNvfp4Dynamic), (kNvfp4Static, None)]:
                 if p.has_device_capability(90):
-                    return has_flashinfer_nvfp4_moe_sm90(
-                        "cutlass", w4a16=activation_key is None
+                    # FlashInfer has no SM90 NVFP4 W4A16 path.
+                    return activation_key is not None and (
+                        has_flashinfer_nvfp4_moe_sm90("cutlass")
                     )
                 return has_flashinfer_nvfp4_sm80_moe()
             if scheme == (kMxfp4Static, kMxfp8Dynamic) and p.has_device_capability(90):

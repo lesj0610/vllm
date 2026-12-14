@@ -249,8 +249,15 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        # W4A16 (below SM100, on packed weights or SM90's native ones) is verified
-        # with BF16 only.
+        if (
+            weight_key == kNvfp4Static
+            and activation_key is None
+            and current_platform.is_device_capability(90)
+        ):
+            return False, (
+                "FlashInfer has no SM90 W4A16 path (NVFP4 weights, BF16 activations)"
+            )
+        # W4A16 (below SM100, on packed weights) is verified with BF16 only.
         if (
             _below_sm100()
             and activation_key is None
@@ -276,7 +283,6 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
                 "cute_dsl",
                 activation_to_flashinfer_int(moe_config.activation),
                 per_token=activation_key == kNvfp4DynamicToken,
-                w4a16=activation_key is None,
             )
         ):
             # SM90 runs these tuples natively (wgmma), not on packed weights
@@ -299,7 +305,7 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             (kNvfp4Static, kNvfp4Dynamic),
             (kNvfp4Static, kNvfp4DynamicToken),
         ]
-        if _below_sm100():  # W4A16 on packed weights or SM90's native ones
+        if _packed_weights():  # W4A16 on packed weights; SM90 has none
             SUPPORTED_W_A.append((kNvfp4Static, None))
         return (weight_key, activation_key) in SUPPORTED_W_A
 
