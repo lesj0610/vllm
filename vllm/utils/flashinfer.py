@@ -693,7 +693,7 @@ def has_flashinfer_bf16_fp4() -> bool:
 
 
 @functools.cache
-def has_flashinfer_sm89_fp4_dense() -> bool:
+def has_flashinfer_sm8x_fp4_dense() -> bool:
     """Return `True` if FlashInfer has the SM8x NVFP4 dense GEMM that quantizes
     the activation in its prep."""
     sm8x = _get_submodule("flashinfer.gemm.fp4_dense_sm8x")

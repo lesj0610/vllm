@@ -25,7 +25,7 @@ from vllm.utils.flashinfer import (
     has_flashinfer,
     has_flashinfer_b12x_gemm,
     has_flashinfer_bf16_fp4,
-    has_flashinfer_sm89_fp4_dense,
+    has_flashinfer_sm8x_fp4_dense,
     is_flashinfer_fp4_gemm_supported,
 )
 
@@ -262,11 +262,11 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
         return out.view(*qa.orig_shape[:-1], output_size)
 
 
-class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
-    """NVFP4 GEMM on SM89 via FlashInfer's dense kernel that quantizes the FP16
-    or BF16 activation in its prep and sums each k128 in FP16. The activation
-    recipe is FlashInfer's FLASHINFER_NVFP4_4OVER6* environment, read once at
-    load. Layers of a shape this kernel does not take run the CUTLASS
+class FlashInferSm8xNvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
+    """NVFP4 GEMM on SM86 and SM89 via FlashInfer's dense kernel that quantizes
+    the FP16 or BF16 activation in its prep and sums each k128 in FP16. The
+    activation recipe is FlashInfer's FLASHINFER_NVFP4_4OVER6* environment, read
+    once at load. Layers of a shape this kernel does not take run the CUTLASS
     wrapper."""
 
     def input_quant_key(self) -> QuantKey | None:
@@ -278,15 +278,15 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
     ) -> tuple[bool, str | None]:
         if compute_capability is None:
             if not current_platform.is_cuda():
-                return False, "FlashInfer SM89 NVFP4 GEMM requires CUDA"
+                return False, "FlashInfer SM8x NVFP4 GEMM requires CUDA"
             capability = current_platform.get_device_capability()
             if capability is None:
                 return False, "CUDA compute capability is unavailable"
             compute_capability = capability.to_int()
-        if compute_capability != 89:
-            return False, "FlashInfer SM89 NVFP4 GEMM requires sm_89"
-        if not has_flashinfer_sm89_fp4_dense():
-            return False, "FlashInfer SM89 NVFP4 dense GEMMs are unavailable"
+        if compute_capability not in (86, 89):
+            return False, "FlashInfer SM8x NVFP4 GEMM requires sm_86 or sm_89"
+        if not has_flashinfer_sm8x_fp4_dense():
+            return False, "FlashInfer SM8x NVFP4 dense GEMMs are unavailable"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -302,13 +302,13 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
         super().process_weights_after_loading(layer)
         if dtype not in (torch.float16, torch.bfloat16) or n % 32 or k % 32:
             logger.warning_once(
-                "FlashInfer SM89 NVFP4 GEMM does not take %s [N=%d, K=%d] "
+                "FlashInfer SM8x NVFP4 GEMM does not take %s [N=%d, K=%d] "
                 "layers; they run the CUTLASS wrapper.",
                 dtype,
                 n,
                 k,
             )
-            layer.flashinfer_sm89_gemm = "cutlass"
+            layer.flashinfer_sm8x_gemm = "cutlass"
             return
         # The recipe's global scale is e4m3_max * 6 / amax; the checkpoint's
         # assumes 448.
@@ -320,7 +320,7 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
                 layer.input_global_scale_inv.data * (e4m3_max / 448.0),
             )
             replace_parameter(layer, "alpha", layer.alpha.data * (448.0 / e4m3_max))
-        layer.flashinfer_sm89_gemm = "quantize_a"
+        layer.flashinfer_sm8x_gemm = "quantize_a"
         layer.flashinfer_nvfp4_4over6_code = nvfp4_4over6_code(nvfp4_4over6_config)
 
     def apply_weights(
@@ -329,7 +329,7 @@ class FlashInferSm89NvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
         x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        gemm = layer.flashinfer_sm89_gemm
+        gemm = layer.flashinfer_sm8x_gemm
         if gemm == "cutlass":
             return super().apply_weights(layer, x, bias)
         assert isinstance(x, torch.Tensor)
