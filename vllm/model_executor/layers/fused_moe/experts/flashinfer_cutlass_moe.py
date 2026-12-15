@@ -318,18 +318,23 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 ]
                 and p.has_device_capability(90)
             )
-            # fp8 block-scale on 9.0
+            # fp8 block-scale, wmxfp4a16 on 9.0
             or (
-                scheme == (kFp8Static128BlockSym, kFp8Dynamic128Sym)
+                scheme
+                in [
+                    (kMxfp4Static, None),
+                    (kFp8Static128BlockSym, kFp8Dynamic128Sym),
+                ]
                 and p.is_device_capability(90)
             )
-            # nvfp4 and wmxfp4amxfp8 on 8.0+ (software kernels below 10.0)
-            or scheme in [(kNvfp4Static, kNvfp4Dynamic), (kMxfp4Static, kMxfp8Dynamic)]
-            # nvfp4 and wmxfp4 w4a16 below 10.0 (software kernels but wmxfp4a16
-            # on 9.0)
+            # nvfp4, wmxfp4amxfp8 on 10.0+
             or (
-                scheme in [(kNvfp4Static, None), (kMxfp4Static, None)]
-                and not p.has_device_capability(100)
+                scheme
+                in [
+                    (kMxfp4Static, kMxfp8Dynamic),
+                    (kNvfp4Static, kNvfp4Dynamic),
+                ]
+                and p.has_device_capability(100)
             )
         )
 
@@ -467,9 +472,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             assert self.w1_scale is not None and self.w2_scale is not None, (
                 "w1_scale and w2_scale must not be None for FlashInferExperts"
             )
-            # Flashinfer CUTLASS kernel takes scalar global scales,
-            # min because inv_scale.
-            # Below SM100 they are packed weights (prepare_sm80_nvfp4_weights); the
+            # Below SM100 the weight scales are packed (prepare_sm80_nvfp4_weights); the
             # SM100 kernels read them as int32.
             w1_scale, w2_scale = (
                 s.view(torch.int32) if s.dtype == torch.float8_e4m3fn else s
@@ -482,6 +485,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             if not current_platform.has_device_capability(100):
                 assert a1_gscale is not None and a2_gscale is not None
                 a1_gscale, a2_gscale = a1_gscale[0], a2_gscale[0]
+            # Flashinfer CUTLASS kernel takes scalar global scales,
+            # min because inv_scale.
             quant_scales = [
                 a1_gscale,
                 w1_scale,

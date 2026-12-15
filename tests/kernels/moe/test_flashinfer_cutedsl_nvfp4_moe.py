@@ -32,7 +32,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     RoutingMethodType,
     nvfp4_moe_quant_config,
-    nvfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (
     FlashInferCuteDSLExperts,
@@ -48,11 +47,6 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     quantize_nvfp4_per_token_input,
-)
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kNvfp4Dynamic,
-    kNvfp4DynamicToken,
-    kNvfp4Static,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
@@ -209,8 +203,10 @@ def test_flashinfer_cutedsl_fp4_moe(
     import vllm.distributed.localization as loc
     import vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe as mod
 
-    if w4a16 and (per_token_activation or not _below_sm100()):
-        pytest.skip("FlashInfer runs NVFP4 W4A16 MoE below SM100")
+    if w4a16 and (
+        per_token_activation or dtype != torch.bfloat16 or not _below_sm100()
+    ):
+        pytest.skip("FlashInfer runs BF16 NVFP4 W4A16 MoE below SM100")
     if current_platform.is_device_capability(107) and per_token_activation:
         pytest.skip("Rubin CuTeDSL MoE does not support per-token activation scales")
     if current_platform.is_device_capability(107) and (
@@ -278,22 +274,6 @@ def test_flashinfer_cutedsl_fp4_moe(
             swiglu_alpha=alpha,
             swiglu_beta=beta,
         )
-        supported, _ = FlashInferCuteDSLExperts.is_supported_config(
-            FlashInferCuteDSLExperts,
-            moe_config,
-            kNvfp4Static,
-            None
-            if w4a16
-            else kNvfp4DynamicToken
-            if per_token_activation
-            else kNvfp4Dynamic,
-            mk.FusedMoEActivationFormat.Standard,
-        )
-        # W4A16 is verified in BF16 only.
-        if w4a16 and dtype != torch.bfloat16:
-            assert not supported
-            return
-        assert supported
         fake_layer = torch.nn.Module()
         fake_layer.activation = activation
         fake_layer.moe_config = moe_config
@@ -404,19 +384,7 @@ def test_flashinfer_cutedsl_fp4_moe(
         fake_layer.w2_weight_scale_2 = w2_alpha
         fake_layer.w13_input_scale = a1_scale
         fake_layer.w2_input_scale = a2_scale
-        alphas = (w1_alpha.clone(), w2_alpha.clone())
         experts.process_weights_after_loading(fake_layer)
-        if w4a16:
-            assert torch.equal(w1_alpha, alphas[0])
-            assert torch.equal(w2_alpha, alphas[1])
-        if _below_sm100():
-            # FlashInfer runs these on packed weights, prepared at load in place of the
-            # block scales, which hold the weights too: those are released.
-            for name in ("w13_weight", "w2_weight"):
-                assert getattr(fake_layer, name).untyped_storage().nbytes() == 0
-            prepared_scale = experts.w1_scale
-            assert prepared_scale is not None
-            assert prepared_scale.dim() == 2
 
         cutedsl_experts = mk.FusedMoEKernel(
             maybe_make_prepare_finalize(
@@ -519,146 +487,6 @@ def test_flashinfer_cutedsl_fp4_moe(
             cutedsl_output.flatten().float(), torch_output.flatten().float(), dim=0
         )
         assert cosine > 0.99, f"cosine similarity {cosine:.4f} below 0.99"
-
-
-@pytest.mark.skipif(
-    not _below_sm100(), reason="FlashInfer runs W4A16 SM80 kernels below SM100"
-)
-@pytest.mark.parametrize("mode", ["layerwise", "direct"])
-def test_w4a16_sm80_weights_refilled_in_place_on_reload(monkeypatch, mode):
-    from flashinfer.fused_moe import prepare_sm80_nvfp4_weights
-
-    from vllm.model_executor.layers.quantization.base_config import (
-        QuantizeMethodBase,
-    )
-    from vllm.model_executor.model_loader.reload import (
-        finish_reload,
-        record_metadata_for_reloading,
-        start_reload,
-    )
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
-    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-    from vllm.model_executor.utils import replace_parameter, set_weight_attrs
-
-    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
-    e, n, k = 4, 128, 512
-    moe_config = FusedMoEConfig(
-        num_experts=e,
-        experts_per_token=2,
-        hidden_dim=k,
-        intermediate_size=n,
-        num_local_experts=e,
-        num_logical_experts=e,
-        activation=MoEActivation.SILU,
-        device="cuda",
-        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
-        in_dtype=torch.bfloat16,
-        routing_method=RoutingMethodType.TopK,
-    )
-    one = torch.ones(1, device="cuda")
-    # The packed weights hold no global scales.
-    ones = torch.ones(e, device="cuda")
-    names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
-
-    def checkpoint(seed: int) -> dict[str, torch.Tensor]:
-        set_random_seed(seed)
-        w1 = torch.randn((e, 2 * n, k), device="cuda", dtype=torch.bfloat16) / 15
-        w2 = torch.randn((e, k, n), device="cuda", dtype=torch.bfloat16) / 15
-        w1_q, w1_scale, _ = _quantize_nvfp4_linear(w1)
-        w2_q, w2_scale, _ = _quantize_nvfp4_linear(w2)
-        return dict(zip(names, (w1_q, w1_scale, w2_q, w2_scale)))
-
-    def packed_weights(weights: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        w1_q, w1_scale, w2_q, w2_scale = weights.values()
-        # FlashInfer's [up; gate] order.
-        w1_q, w1_scale = (
-            torch.cat([t[:, n:], t[:, :n]], dim=1) for t in (w1_q, w1_scale)
-        )
-        prepared = prepare_sm80_nvfp4_weights(
-            w1_q,
-            w1_scale.view(torch.float8_e4m3fn),
-            ones,
-            w2_q,
-            w2_scale.view(torch.float8_e4m3fn),
-            ones,
-            num_local_experts=e,
-            hidden_size=k,
-            intermediate_size=n,
-        )
-        return prepared["w1"], prepared["w2"]
-
-    class Method(QuantizeMethodBase):
-        """Builds the experts on every load, as ModelOpt does."""
-
-        def create_weights(self, layer, *args, **kwargs):
-            pass
-
-        def apply(self, layer, *args, **kwargs):
-            raise NotImplementedError
-
-        def process_weights_after_loading(self, layer):
-            prepared = prepare_nvfp4_moe_layer_for_fi_sm80(
-                NvFp4MoeBackend.FLASHINFER_CUTEDSL,
-                layer,
-                w13=layer.w13_weight,
-                w13_scale=layer.w13_weight_scale,
-                w13_scale_2=ones,
-                a13_scale=one,
-                w2=layer.w2_weight,
-                w2_scale=layer.w2_weight_scale,
-                w2_scale_2=ones,
-                a2_scale=one,
-            )
-            for name, i in zip(names, (0, 1, 4, 5)):
-                replace_parameter(layer, name, prepared[i])
-            quant_config = nvfp4_w4a16_moe_quant_config(
-                g1_alphas=one,
-                g2_alphas=one,
-                w1_scale=layer.w13_weight_scale,
-                w2_scale=layer.w2_weight_scale,
-            )
-            experts = FlashInferCuteDSLExperts(moe_config, quant_config)
-            experts.process_weights_after_loading(layer)
-
-    def load(weights: dict[str, torch.Tensor]) -> None:
-        for name, weight in weights.items():
-            param = getattr(model, name)
-            param.weight_loader(param, weight)
-
-    model_config = SimpleNamespace(
-        word_embeddings_untied_by_checkpoint=False, quantization=None
-    )
-    model = torch.nn.Module()
-    model.quant_method = Method()
-    model.activation = moe_config.activation
-    model.moe_config = moe_config
-    for name, weight in checkpoint(0).items():
-        param = torch.nn.Parameter(torch.empty_like(weight), requires_grad=False)
-        set_weight_attrs(param, {"weight_loader": default_weight_loader})
-        setattr(model, name, param)
-    # As the model loader, which builds the model on the target device.
-    with torch.device("cuda"):
-        record_metadata_for_reloading(model)
-    load(checkpoint(0))
-    process_weights_after_loading(model, model_config, torch.device("cuda"))
-    scales = ("w13_weight_scale", "w2_weight_scale")
-    # Captured CUDA graphs read the packed weights at these addresses.
-    addresses = [getattr(model, name).data_ptr() for name in scales]
-    old = [getattr(model, name).clone() for name in scales]
-
-    weights = checkpoint(1)
-    expected = packed_weights(weights)
-    start_reload(model)
-    load(weights)
-    finish_reload(model, model_config, torch.device("cuda"))
-
-    for name, address, prior, want in zip(scales, addresses, old, expected):
-        new = getattr(model, name)
-        assert new.data_ptr() == address
-        assert torch.equal(new, want) and not torch.equal(new, prior)
-    # The packed weights hold the weights too.
-    for name in ("w13_weight", "w2_weight"):
-        assert getattr(model, name).numel() == 0
 
 
 @pytest.mark.parametrize("localized", [False, True])

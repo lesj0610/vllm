@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
-
 import torch
 
 import vllm.envs as envs
@@ -51,46 +49,6 @@ def _one_sm_count(res) -> int:
         "Widen localized_sm_count to a list in FlashInfer before allowing this."
     )
     return counts[0]
-
-
-def _flashinfer_activation_kwargs(
-    activation: MoEActivation,
-    swiglu_alpha: float | None,
-    swiglu_beta: float | None,
-    swiglu_limit: float | None,
-    situ_beta: float | None = None,
-    situ_linear_beta: float | None = None,
-) -> dict[str, Any]:
-    # The kernel defaults swiglu_{alpha,beta,limit} to the plain-SwiGLU
-    # values, so only forward the ones the model actually sets.
-    swiglu_params: dict[str, float | None] = {}
-    if activation == MoEActivation.SILU:
-        swiglu_params = {"swiglu_limit": swiglu_limit}
-    elif activation in (
-        MoEActivation.SWIGLUOAI,
-        MoEActivation.SWIGLUOAI_UNINTERLEAVE,
-    ):
-        swiglu_params = {
-            "swiglu_alpha": swiglu_alpha,
-            "swiglu_beta": swiglu_beta,
-            "swiglu_limit": swiglu_limit,
-        }
-    elif activation == MoEActivation.SITU:
-        # The cute_dsl kernel keys SiTU on situ_beta and requires
-        # activation_type to stay a base type (ActivationType.Situ is
-        # rejected by normalize_cute_dsl_moe_activation_type), so the
-        # Swiglu base type is passed below and SiTU rides the betas.
-        if situ_beta is None:
-            raise ValueError("SITU activation requires moe_config.activation_situ_beta")
-        swiglu_params = {"situ_beta": situ_beta, "situ_linear_beta": situ_linear_beta}
-    return {
-        # normalize_cute_dsl_moe_activation_type rejects ActivationType.Situ,
-        # so SiTU is expressed as the SILU base type plus the betas above.
-        "activation_type": activation_to_flashinfer_int(
-            MoEActivation.SILU if activation == MoEActivation.SITU else activation
-        ),
-        **{k: v for k, v in swiglu_params.items() if v is not None},
-    }
 
 
 def _below_sm100() -> bool:
@@ -202,16 +160,6 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
                 else {}
             ),
         }
-
-    def _activation_kwargs(self, activation: MoEActivation) -> dict[str, Any]:
-        return _flashinfer_activation_kwargs(
-            activation,
-            self.gemm1_alpha,
-            self.gemm1_beta,
-            self.gemm1_clamp_limit,
-            self.situ_beta,
-            self.situ_linear_beta,
-        )
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -370,6 +318,35 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         # The functional API expects x_sf with trailing dim: (M, K//16, 1).
         x_sf = None if block_scale is None else block_scale.unsqueeze(-1)
 
+        # The kernel defaults swiglu_{alpha,beta,limit} to the plain-SwiGLU
+        # values, so only forward the ones the model actually sets.
+        swiglu_params: dict[str, float | None] = {}
+        if activation == MoEActivation.SILU:
+            swiglu_params = {"swiglu_limit": self.gemm1_clamp_limit}
+        elif activation in (
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        ):
+            swiglu_params = {
+                "swiglu_alpha": self.gemm1_alpha,
+                "swiglu_beta": self.gemm1_beta,
+                "swiglu_limit": self.gemm1_clamp_limit,
+            }
+        elif activation == MoEActivation.SITU:
+            # The cute_dsl kernel keys SiTU on situ_beta and requires
+            # activation_type to stay a base type (ActivationType.Situ is
+            # rejected by normalize_cute_dsl_moe_activation_type), so the
+            # Swiglu base type is passed below and SiTU rides the betas.
+            if self.situ_beta is None:
+                raise ValueError(
+                    "SITU activation requires moe_config.activation_situ_beta"
+                )
+            swiglu_params = {
+                "situ_beta": self.situ_beta,
+                "situ_linear_beta": self.situ_linear_beta,
+            }
+        swiglu_kwargs = {k: v for k, v in swiglu_params.items() if v is not None}
+
         per_token_kwargs = (
             {"per_token_scale": per_token_scale} if self.per_token_activation else {}
         )
@@ -392,7 +369,12 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             output_dtype=output.dtype,
             moe_output=output,
             autotune_use_cuda_graph=self.autotune_use_cuda_graph,
-            **self._activation_kwargs(activation),
+            # normalize_cute_dsl_moe_activation_type rejects ActivationType.Situ,
+            # so SiTU is expressed as the SILU base type plus the betas below.
+            activation_type=activation_to_flashinfer_int(
+                MoEActivation.SILU if activation == MoEActivation.SITU else activation
+            ),
+            **swiglu_kwargs,
             **per_token_kwargs,
             quant_mode="w4a16" if self.w4a16 else "w4a4",
             # Full-width weight metadata is retained even when storage is released.
