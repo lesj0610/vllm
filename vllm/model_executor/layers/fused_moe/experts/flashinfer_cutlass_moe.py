@@ -9,6 +9,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
@@ -259,13 +260,20 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         ) or self._quantizes_nvfp4_input
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def is_supported_config(
         cls: type[mk.FusedMoEExperts],
-        moe_config: mk.FusedMoEConfig,
+        moe_config: FusedMoEConfig,
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        # Only the MXFP4 path passes the expert biases to the kernel.
+        if moe_config.has_bias and weight_key != kMxfp4Static:
+            return False, "kernel supports expert bias only with mxfp4 weights"
         # FP4 W4A16 is verified with BF16 only (MXFP4's apply asserts it).
         if (weight_key, activation_key) in [
             (kNvfp4Static, None),
