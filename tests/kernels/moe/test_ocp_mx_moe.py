@@ -1577,6 +1577,7 @@ def test_flashinfer_mxfp4_sm80(monkeypatch, workspace_init, moe_backend, mxfp8):
     del w13_ref, w2_ref
 
     layer = torch.nn.Module()
+    layer.moe_config = moe_config
     converted = mxfp4_oracle.convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         backend, layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
     )

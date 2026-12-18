@@ -431,7 +431,11 @@ def _runs_on_sm80_kernels(backend: Mxfp4MoeBackend) -> bool:
     p = current_platform
     if p.has_device_capability(100):
         return False
-    if backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16:
+    if backend in (
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+        # FlashInfer's SM8x body of cute_dsl_fused_moe (W4A8); SM90 has none.
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ):
         return not p.has_device_capability(90)
     return backend in (*TRTLLM_BACKENDS, Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8)
 
@@ -1079,7 +1083,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         else:
             hidden_size = round_up(hidden_size, 256)
     elif _runs_on_sm80_kernels(backend):
-        # The SM80 kernels (gated activations only) take what they need unpadded.
+        # The SM80 kernels take what they need nearly unpadded.
         intermediate_size = round_up(intermediate_size, 64)
         hidden_size = round_up(hidden_size, 32)
     elif backend in TRTLLM_BACKENDS:
@@ -1164,13 +1168,20 @@ def _prepare_mxfp4_sm80_weights(
     weights (w13 rows and bias: up, then gate), which it takes in the
     weight-scale slots.
     The weight slots get views of them for TRT-LLM, which reads none, and keep
-    the weights for CUTLASS, which reads their shapes (FlashInferExperts
-    releases them). Their per-expert global scales go to the layer for the
+    the weights for CUTLASS, which reads their shapes (the FlashInfer experts
+    release them). Their per-expert global scales go to the layer for the
     GEMM scalars (make_mxfp4_moe_quant_config)."""
     from flashinfer.fused_moe import prepare_sm80_mxfp4_weights
 
+    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+        activation_to_flashinfer_type,
+    )
+
     num_experts, rows, half_hidden = w13.shape
-    # Gated (the default activation), as the w13 conversions assume.
+    # Gated activations (the default) have [up; gate] rows; plain ones (ClampedRelu2)
+    # one block of I rows, and FlashInfer takes their activation type.
+    activation = layer.moe_config.activation
+    gated = activation.is_gated
     packed = prepare_sm80_mxfp4_weights(
         w13,
         w13_scale,
@@ -1178,7 +1189,12 @@ def _prepare_mxfp4_sm80_weights(
         w2_scale,
         num_local_experts=num_experts,
         hidden_size=2 * half_hidden,
-        intermediate_size=rows // 2,
+        intermediate_size=rows // 2 if gated else rows,
+        **(
+            {}
+            if gated
+            else {"activation_type": activation_to_flashinfer_type(activation)}
+        ),
     )
     replace_parameter(layer, "w13_weight_scale_2", packed["w1_global_scale"])
     replace_parameter(layer, "w2_weight_scale_2", packed["w2_global_scale"])
@@ -1962,9 +1978,12 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     if _runs_on_sm80_kernels(mxfp4_backend):
         # FlashInfer's packed weights of the checkpoint weights replace the experts'
         # own layouts below SM100 (`_prepare_mxfp4_sm80_weights`).
-        # w13 rows are gate (w1), then up (w3): up, then gate.
+        # Gated w13 rows are gate (w1), then up (w3): up, then gate. Plain ones
+        # (ClampedRelu2) have no gate rows.
+        gated = layer.moe_config.activation.is_gated
+
         def up_gate(t: torch.Tensor) -> torch.Tensor:
-            return t.data.roll(w2_weight.shape[2] * 2, 1)
+            return t.data.roll(w2_weight.shape[2] * 2, 1) if gated else t.data
 
         return _prepare_mxfp4_sm80_weights(
             mxfp4_backend,
