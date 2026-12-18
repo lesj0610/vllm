@@ -288,8 +288,9 @@ class VideoBackend(VideoLoader):
                   which a device-side HF video processor can consume without
                   a host round-trip.
                 - `hw_decoders` (PyNvVideoCodec): maximum number of
-                  concurrent decoder slots. Defaults to 2 and must be a
-                  positive integer.
+                  concurrent hardware decoders in each API server. Defaults to
+                  the GPU's NVDEC engine count divided among the API servers
+                  (at least 1); set a positive integer to override it.
                 - `max_width` / `max_height` (PyNvVideoCodec): optional
                   maximum input dimensions configured for each decoder. Both
                   must be positive integers and set together. Values are
@@ -318,11 +319,12 @@ class VideoBackend(VideoLoader):
             frame_recovery=frame_recovery,
         )
 
-        if len(valid) < len(frame_idx):
+        expected = len(set(frame_idx))
+        if len(valid) < expected:
             logger.warning(
                 "%s video loading: expected %d frames but got %d.",
                 backend,
-                len(frame_idx),
+                expected,
                 len(valid),
             )
 
