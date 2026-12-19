@@ -30,7 +30,11 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
+from vllm.utils.deep_gemm import (
+    has_sm8x_indexer_logits,
+    is_deep_gemm_supported,
+    mqa_logits_use_mx_scales,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -79,8 +83,21 @@ def _max_prefill_buffer_size(
     return max_model_len * max(1, (latent_bytes // entry_bytes) * factor)
 
 
+# Head count of FlashInfer's SM8x indexer scorers (`kH` in
+# csrc/dsa_indexer_sm80, `HEADS` in flashinfer.experimental.sm80_dsa_indexer).
+_SM8X_INDEXER_NUM_HEADS = 8
+
+
 def _padded_indexer_num_heads(num_heads: int) -> int:
-    """Pad indexer Q head count up to DeepGEMM's supported MQA-logits counts."""
+    """Pad indexer Q head count up to the supported MQA-logits head counts."""
+    if has_sm8x_indexer_logits():
+        if num_heads > _SM8X_INDEXER_NUM_HEADS:
+            raise ValueError(
+                f"The SM8x indexer scorers take at most {_SM8X_INDEXER_NUM_HEADS} "
+                f"heads, got index_n_heads={num_heads}"
+            )
+        # Zero Q and zero weights make a padded head score exactly zero.
+        return _SM8X_INDEXER_NUM_HEADS
     if not is_deep_gemm_supported():
         return num_heads
     return next(
@@ -584,6 +601,11 @@ class Mistral5Indexer(nn.Module):
         hidden_size = config.hidden_size
         self.n_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
+        if has_sm8x_indexer_logits() and self.head_dim != 128:
+            raise ValueError(
+                "The SM8x indexer scorers take head_dim 128, got "
+                f"index_head_dim={self.head_dim}"
+            )
         self.topk_tokens = config.index_topk
         self.is_fp8 = getattr(config, "dsa_fp8_indexer", True)
         self.n_heads_padded = (
@@ -629,6 +651,9 @@ class Mistral5Indexer(nn.Module):
             and current_platform.is_cuda()
             and self.head_dim == 128
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            # the SM8x scorers take their own uint8-packed FP8 layout, and the
+            # fused prep kernels need Triton fp8e4nv, which SM80/SM86 lack
+            and not has_sm8x_indexer_logits()
         )
 
         cache_head_dim, cache_dtype = indexer_cache_row(config)
