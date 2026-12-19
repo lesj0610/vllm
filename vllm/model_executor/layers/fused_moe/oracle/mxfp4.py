@@ -425,6 +425,29 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     )
 
 
+def _runs_on_sm80_kernels(backend: Mxfp4MoeBackend) -> bool:
+    """Whether FlashInfer runs the backend on packed weights (software kernels): below
+    SM100, but for SM90's CUTLASS W4A16, which keeps its native kernels."""
+    p = current_platform
+    if p.has_device_capability(100):
+        return False
+    if backend in (
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+        # FlashInfer's SM8x body of cute_dsl_fused_moe (W4A8); SM90 has none.
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ):
+        return not p.has_device_capability(90)
+    return backend in (*TRTLLM_BACKENDS, Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8)
+
+
+def releases_checkpoint_weights(backend: Mxfp4MoeBackend) -> bool:
+    """Whether the backend's experts release the checkpoint weights the packed weights
+    hold too (`release_nvfp4_sm80_weights`), which direct reload cannot allow.
+    TRT-LLM's packed weights are views of them instead (see
+    `_prepare_mxfp4_sm80_weights`)."""
+    return _runs_on_sm80_kernels(backend) and backend not in TRTLLM_BACKENDS
+
+
 def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
     """Available backends in priority order, BF16-act variant before
     activation-quantized variant within each vendor family."""
@@ -468,6 +491,13 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
             _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.BATCHED_MARLIN) + 1,
             Mxfp4MoeBackend.TRITON,
         )
+    elif current_platform.is_cuda() and current_platform.is_device_capability(90):
+        # SM90 runs the FlashInfer TRT-LLM backends on packed weights (software
+        # kernels): TRITON, which gpt-oss is served on, stays ahead of them.
+        for backend in TRTLLM_BACKENDS:
+            _AVAILABLE_BACKENDS.remove(backend)
+        i = _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.TRITON) + 1
+        _AVAILABLE_BACKENDS[i:i] = TRTLLM_BACKENDS
     return prioritize_humming(_AVAILABLE_BACKENDS)
 
 
@@ -1052,6 +1082,10 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
             hidden_size = round_up(hidden_size, 128)
         else:
             hidden_size = round_up(hidden_size, 256)
+    elif _runs_on_sm80_kernels(backend):
+        # The SM80 kernels take what they need nearly unpadded.
+        intermediate_size = round_up(intermediate_size, 64)
+        hidden_size = round_up(hidden_size, 32)
     elif backend in TRTLLM_BACKENDS:
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 256)
@@ -1111,6 +1145,70 @@ def _interleave_gate_up_rows(t: torch.Tensor) -> torch.Tensor:
     assert t.size(1) % 2 == 0, f"expected an even gate/up row count, got {t.size(1)}"
     gate, up = t.chunk(2, dim=1)
     return torch.stack((gate, up), dim=2).flatten(1, 2)
+
+
+def _prepare_mxfp4_sm80_weights(
+    backend: Mxfp4MoeBackend,
+    layer: torch.nn.Module,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w13_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """FlashInfer's packed weights (_runs_on_sm80_kernels) of the checkpoint
+    weights (w13 rows and bias: up, then gate), which it takes in the
+    weight-scale slots.
+    The weight slots get views of them for TRT-LLM, which reads none, and keep
+    the weights for CUTLASS, which reads their shapes (the FlashInfer experts
+    release them). Their per-expert global scales go to the layer for the
+    GEMM scalars (make_mxfp4_moe_quant_config)."""
+    from flashinfer.fused_moe import prepare_sm80_mxfp4_weights
+
+    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+        activation_to_flashinfer_type,
+    )
+
+    num_experts, rows, half_hidden = w13.shape
+    # Gated activations (the default) have [up; gate] rows; plain ones (ClampedRelu2)
+    # one block of I rows, and FlashInfer takes their activation type.
+    activation = layer.moe_config.activation
+    gated = activation.is_gated
+    packed = prepare_sm80_mxfp4_weights(
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        num_local_experts=num_experts,
+        hidden_size=2 * half_hidden,
+        intermediate_size=rows // 2 if gated else rows,
+        **(
+            {}
+            if gated
+            else {"activation_type": activation_to_flashinfer_type(activation)}
+        ),
+    )
+    replace_parameter(layer, "w13_weight_scale_2", packed["w1_global_scale"])
+    replace_parameter(layer, "w2_weight_scale_2", packed["w2_global_scale"])
+    r1, r2 = packed["w1"], packed["w2"]
+    if backend in TRTLLM_BACKENDS:
+        w13, w2 = r1.unsqueeze(1), r2.unsqueeze(1)
+    return (
+        w13,
+        w2,
+        r1,
+        r2,
+        None if w13_bias is None else w13_bias.float(),
+        None if w2_bias is None else w2_bias.float(),
+    )
 
 
 def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
@@ -1200,6 +1298,23 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w2_weight_scale,
             w13_bias,
             w2_bias,
+        )
+
+    elif _runs_on_sm80_kernels(mxfp4_backend):
+        # w13 rows alternate gate (even) and up (odd): up, then gate.
+        def up_gate(t: torch.Tensor) -> torch.Tensor:
+            return torch.cat([t[:, 1::2], t[:, ::2]], dim=1)
+
+        assert w13_bias is not None and w2_bias is not None
+        return _prepare_mxfp4_sm80_weights(
+            mxfp4_backend,
+            layer,
+            up_gate(w13_weight.data),
+            up_gate(w13_weight_scale.data),
+            w2_weight.data,
+            w2_weight_scale.data,
+            up_gate(w13_bias.data),
+            w2_bias.data,
         )
 
     elif mxfp4_backend in TRTLLM_BACKENDS:
@@ -1860,6 +1975,26 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w13_bias=w13_bias,
             w2_bias=w2_bias,
         )
+    if _runs_on_sm80_kernels(mxfp4_backend):
+        # FlashInfer's packed weights of the checkpoint weights replace the experts'
+        # own layouts below SM100 (`_prepare_mxfp4_sm80_weights`).
+        # Gated w13 rows are gate (w1), then up (w3): up, then gate. Plain ones
+        # (ClampedRelu2) have no gate rows.
+        gated = layer.moe_config.activation.is_gated
+
+        def up_gate(t: torch.Tensor) -> torch.Tensor:
+            return t.data.roll(w2_weight.shape[2] * 2, 1) if gated else t.data
+
+        return _prepare_mxfp4_sm80_weights(
+            mxfp4_backend,
+            layer,
+            up_gate(w13_weight),
+            up_gate(w13_weight_scale),
+            w2_weight.data,
+            w2_weight_scale.data,
+            None if w13_bias is None else up_gate(w13_bias),
+            None if w2_bias is None else w2_bias.data,
+        )
     if experts_cls is None:
         raise ValueError("No MXFP4 MoE experts were selected for weight conversion.")
     prepare = getattr(experts_cls, "prepare_mxfp4_weights", None)
@@ -1906,6 +2041,11 @@ def make_mxfp4_moe_quant_config(
     Pass `moe_config` and the `activation_key` given to backend selection to set
     the AITER experts' `deferred_activation_key`; the user override applies to
     `activation_key` here as it does there."""
+    # Packed weights (_prepare_mxfp4_sm80_weights) leave the hidden size
+    # unpadded and their global scales on the layer.
+    on_sm80 = _runs_on_sm80_kernels(mxfp4_backend)
+    g1_alphas = getattr(layer, "w13_weight_scale_2", None) if on_sm80 else None
+    g2_alphas = getattr(layer, "w2_weight_scale_2", None) if on_sm80 else None
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
@@ -1951,8 +2091,10 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
-            mx_alignment=256 if is_trtllm else 128,
+            mx_alignment=0 if on_sm80 else (256 if is_trtllm else 128),
             is_scale_swizzled=False,
+            g1_alphas=g1_alphas,
+            g2_alphas=g2_alphas,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8:
         # CUTLASS kernel expects swizzled mxfp8 activation scales.
@@ -1965,6 +2107,8 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
             is_scale_swizzled=True,
+            g1_alphas=g1_alphas,
+            g2_alphas=g2_alphas,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         # W4A8: MXFP4 weights + static FP8 activations
@@ -2019,6 +2163,8 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
+            g1_alphas=g1_alphas,
+            g2_alphas=g2_alphas,
         )
         if moe_config is not None and mxfp4_backend in (
             Mxfp4MoeBackend.AITER_MXFP4_BF16,

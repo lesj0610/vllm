@@ -4,6 +4,7 @@
 import torch
 
 from vllm._custom_ops import scaled_fp4_quant
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
 )
@@ -24,9 +25,28 @@ from vllm.utils.flashinfer import (
     has_flashinfer,
     has_flashinfer_b12x_gemm,
     has_flashinfer_bf16_fp4,
+    has_flashinfer_sm8x_fp4_dense,
+    is_flashinfer_fp4_gemm_supported,
 )
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
+
+logger = init_logger(__name__)
+
+
+def _flashinfer_supports_below_sm100(
+    backend: str, compute_capability: int | None = None, weight_only: bool = False
+) -> bool:
+    """Return whether FlashInfer reports this NVFP4 GEMM backend on a GPU
+    below SM100, which the SM100+ checks of these kernels do not admit."""
+    if compute_capability is None:
+        capability = current_platform.get_device_capability()
+        if capability is None:
+            return False
+        compute_capability = capability.to_int()
+    return compute_capability < 100 and is_flashinfer_fp4_gemm_supported(
+        backend, compute_capability, weight_only
+    )
 
 
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
@@ -44,8 +64,12 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
                 return False, "CUDA compute capability is unavailable"
             compute_capability = capability.to_int()
 
-        if compute_capability not in (100, 103) and not (
-            compute_capability >= 120 and compute_capability < 130
+        if (
+            compute_capability not in (100, 103)
+            and not (compute_capability >= 120 and compute_capability < 130)
+            and not _flashinfer_supports_below_sm100(
+                "cute-dsl", compute_capability, weight_only=True
+            )
         ):
             return False, "FlashInfer CuTe-DSL W4A16 requires sm_100 or sm_12x"
         if not has_flashinfer_bf16_fp4():
@@ -126,7 +150,10 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not current_platform.is_device_capability_family(100):
+        if not (
+            current_platform.is_device_capability_family(100)
+            or _flashinfer_supports_below_sm100("cute-dsl", compute_capability)
+        ):
             return False, "FlashInfer cutedsl requires sm_10x"
         if not has_flashinfer():
             return False, "FlashInfer required"
@@ -192,7 +219,7 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
             cutlass_fp4_supported()
             and current_platform.has_device_capability(100)
             and has_flashinfer()
-        ):
+        ) or _flashinfer_supports_below_sm100("cutlass", compute_capability):
             return True, None
         return False, "FlashInfer + >=sm_100 required"
 
@@ -235,6 +262,96 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
         return out.view(*qa.orig_shape[:-1], output_size)
 
 
+class FlashInferSm8xNvFp4LinearKernel(FlashInferCutlassNvFp4LinearKernel):
+    """NVFP4 GEMM on SM86 and SM89 via FlashInfer's dense kernel that quantizes
+    the FP16 or BF16 activation in its prep and sums each k128 in FP16. The
+    activation recipe is FlashInfer's FLASHINFER_NVFP4_4OVER6* environment, read
+    once at load. Layers of a shape this kernel does not take run the CUTLASS
+    wrapper."""
+
+    def input_quant_key(self) -> QuantKey | None:
+        return None
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if compute_capability is None:
+            if not current_platform.is_cuda():
+                return False, "FlashInfer SM8x NVFP4 GEMM requires CUDA"
+            capability = current_platform.get_device_capability()
+            if capability is None:
+                return False, "CUDA compute capability is unavailable"
+            compute_capability = capability.to_int()
+        if compute_capability not in (86, 89):
+            return False, "FlashInfer SM8x NVFP4 GEMM requires sm_86 or sm_89"
+        if not has_flashinfer_sm8x_fp4_dense():
+            return False, "FlashInfer SM8x NVFP4 dense GEMMs are unavailable"
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from flashinfer.quantization.nvfp4_quantization_utils import (
+            current_nvfp4_4over6_config,
+            nvfp4_4over6_code,
+            nvfp4_e4m3_max,
+        )
+
+        n, k = layer.weight.shape[0], 2 * layer.weight.shape[1]
+        dtype = getattr(layer, "params_dtype", torch.get_default_dtype())
+        nvfp4_4over6_config = current_nvfp4_4over6_config()
+        super().process_weights_after_loading(layer)
+        if dtype not in (torch.float16, torch.bfloat16) or n % 32 or k % 32:
+            logger.warning_once(
+                "FlashInfer SM8x NVFP4 GEMM does not take %s [N=%d, K=%d] "
+                "layers; they run the CUTLASS wrapper.",
+                dtype,
+                n,
+                k,
+            )
+            layer.flashinfer_sm8x_gemm = "cutlass"
+            return
+        # The recipe's global scale is e4m3_max * 6 / amax; the checkpoint's
+        # assumes 448.
+        e4m3_max = nvfp4_e4m3_max(nvfp4_4over6_config)
+        if e4m3_max != 448.0:
+            replace_parameter(
+                layer,
+                "input_global_scale_inv",
+                layer.input_global_scale_inv.data * (e4m3_max / 448.0),
+            )
+            replace_parameter(layer, "alpha", layer.alpha.data * (448.0 / e4m3_max))
+        layer.flashinfer_sm8x_gemm = "quantize_a"
+        layer.flashinfer_nvfp4_4over6_code = nvfp4_4over6_code(nvfp4_4over6_config)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        gemm = layer.flashinfer_sm8x_gemm
+        if gemm == "cutlass":
+            return super().apply_weights(layer, x, bias)
+        assert isinstance(x, torch.Tensor)
+
+        from vllm.utils.flashinfer import flashinfer_sm8x_mm_fp4_quantize_a
+
+        output_size = layer.output_size_per_partition
+        x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+        out = flashinfer_sm8x_mm_fp4_quantize_a(
+            x_2d,
+            layer.input_global_scale_inv,
+            layer.weight.t(),
+            layer.weight_scale,
+            layer.alpha,
+            layer.flashinfer_nvfp4_4over6_code,
+        )
+        out = slice_nvfp4_output(out, output_size)
+        if bias is not None:
+            out = out + bias
+        return out.view(*x.shape[:-1], output_size)
+
+
 class FlashInferTrtllmNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's TensorRT-LLM wrapper."""
 
@@ -245,7 +362,10 @@ class FlashInferTrtllmNvFp4LinearKernel(NvFp4LinearKernel):
         # FlashInfer's TRT-LLM FP4 GEMM only supports the SM100 family.
         if not (
             current_platform.is_cuda()
-            and current_platform.is_device_capability_family(100)
+            and (
+                current_platform.is_device_capability_family(100)
+                or _flashinfer_supports_below_sm100("trtllm", compute_capability)
+            )
         ):
             return False, "FlashInfer TRT-LLM NVFP4 GEMM requires CUDA sm_10x"
         if has_flashinfer():
@@ -321,7 +441,11 @@ class FlashInferCudnnNvFp4LinearKernel(NvFp4LinearKernel):
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
         if not (
-            current_platform.is_cuda() and current_platform.has_device_capability(100)
+            current_platform.is_cuda()
+            and (
+                current_platform.has_device_capability(100)
+                or _flashinfer_supports_below_sm100("cudnn", compute_capability)
+            )
         ):
             return False, "NVFP4 activation quantization requires CUDA sm_100+"
         if has_flashinfer():

@@ -21,6 +21,9 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
+from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    release_nvfp4_sm80_weights,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
     has_flashinfer_situ_activation,
@@ -35,7 +38,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    flashinfer_nvfp4_4over6_from_env,
+    has_flashinfer_nvfp4_sm80_moe,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 logger = init_logger(__name__)
 
@@ -65,6 +72,15 @@ class TrtLlmNvFp4ExpertsBase:
             and activation_key == kNvfp4DynamicToken
         ):
             return False, "SWIGLUSTEP requires per-tensor NVFP4 activation scales"
+        if (
+            activation_key == kNvfp4Dynamic
+            and not current_platform.has_device_capability(100)
+            and flashinfer_nvfp4_4over6_from_env()
+        ):
+            # The SM80 kernels apply 4over6 to per-token activations only.
+            return False, (
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
+            )
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -95,6 +111,8 @@ class TrtLlmNvFp4ExpertsBase:
         self.local_num_experts = moe_config.num_local_experts
         self.ep_rank = moe_config.moe_parallel_config.ep_rank
         self.is_situ = moe_config.activation == MoEActivation.SITU
+        # Weight-shaped meta tensors, once packed weights hold the weights.
+        self._weight_shapes: tuple[torch.Tensor, torch.Tensor] | None = None
 
         self.g1_scale_c = self._compute_g1_scale_c()
 
@@ -170,6 +188,17 @@ class TrtLlmNvFp4ExpertsBase:
             clamp,
         )
 
+    @property
+    def _weight_scales(self) -> tuple[torch.Tensor, torch.Tensor]:
+        w1_scale = self.quant_config.w1_scale
+        w2_scale = self.quant_config.w2_scale
+        assert w1_scale is not None and w2_scale is not None
+        # Below SM100 they are packed weights (prepare_sm80_nvfp4_weights); the
+        # SM100 kernels read E4M3 bytes.
+        if not current_platform.has_device_capability(100):
+            return w1_scale, w2_scale
+        return w1_scale.view(torch.float8_e4m3fn), w2_scale.view(torch.float8_e4m3fn)
+
     def _compute_g1_scale_c(self) -> torch.Tensor:
         assert self.quant_config.g1_alphas is not None
         assert self.quant_config.a2_gscale is not None
@@ -223,14 +252,21 @@ class TrtLlmNvFp4ExpertsBase:
             replace_parameter(layer, "gemm1_alpha", self.gemm1_alpha)
             self.gemm1_alpha = layer.gemm1_alpha
 
+        # Below SM100 the packed weights hold the weights too.
+        if not current_platform.has_device_capability(100):
+            self._weight_shapes = release_nvfp4_sm80_weights(layer)
+
     @staticmethod
     def _supports_current_device() -> bool:
-        """Supports only Blackwell-family GPUs."""
+        """Supports SM80 to SM10x; below SM100 FlashInfer runs the MoE on
+        packed weights."""
         p = current_platform
         return (
             p.is_cuda()
-            and p.is_device_capability_family(100)
+            and p.has_device_capability(80)
+            and not p.has_device_capability(110)
             and has_flashinfer_trtllm_fused_moe()
+            and (p.has_device_capability(100) or has_flashinfer_nvfp4_sm80_moe())
         )
 
     @staticmethod
@@ -277,9 +313,51 @@ class TrtLlmNvFp4ExpertsBase:
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
 
+    @staticmethod
+    def quantizes_static_input(moe_config: FusedMoEConfig) -> bool:
+        """Below SM100 the SM80 kernels quantize the BF16 input under the static
+        global scale as they route it, in place of a separate quantization
+        node. The NVFP4 oracle sizes the all2all payload from this too."""
+        return moe_config.in_dtype == torch.bfloat16 and not (
+            current_platform.has_device_capability(100)
+        )
+
+    @property
+    def _quantizes_static_input(self) -> bool:
+        return not self.per_token_activation and self.quantizes_static_input(
+            self.moe_config
+        )
+
     @property
     def expects_unquantized_inputs(self) -> bool:
-        return self.per_token_activation
+        return self.per_token_activation or self._quantizes_static_input
+
+    def _kernel_input(
+        self, hidden_states: torch.Tensor, a1q_scale: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """The hidden states, their scale and per-token scales for the kernel."""
+        if self.per_token_activation:
+            # Per-token: quantize here (deferred from prepare).
+            hidden_states, block_scale, per_token_scale = (
+                quantize_nvfp4_per_token_input(hidden_states)
+            )
+        elif self._quantizes_static_input:
+            # BF16 input with the static global scale, FP32 [1].
+            a1_gscale = self.quant_config.a1_gscale
+            assert a1q_scale is None and a1_gscale is not None
+            assert hidden_states.dtype == torch.bfloat16
+            return hidden_states, a1_gscale.reshape(-1)[:1].float(), None
+        else:
+            # Quantized in prepare() with the static global scale.
+            assert a1q_scale is not None
+            block_scale, per_token_scale = a1q_scale, None
+        return (
+            hidden_states,
+            block_scale.view(torch.float8_e4m3fn).reshape(
+                *hidden_states.shape[:-1], -1
+            ),
+            per_token_scale,
+        )
 
     def _get_chunk_size(self) -> int:
         MAX_GRID_Y = 65535
@@ -324,6 +402,17 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         super().__init__(moe_config, quant_config, per_token_activation)
         # Each launch permutes into its own buffer, so a chunked call finalizes.
         moe_config.limit_deferred_moe_finalize(self._get_chunk_size())
+
+    def moe_problem_size(
+        self,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[int, int, int, int, int]:
+        if self._weight_shapes is not None:
+            w1, w2 = self._weight_shapes
+        return super().moe_problem_size(a1, w1, w2, topk_ids)
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
@@ -372,34 +461,28 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         assert self.quant_config.w1_scale is not None
         assert self.quant_config.w2_scale is not None
 
-        # Per-token: input is unquantized, quantize it here. Otherwise it was
-        # already quantized in prepare() with the static global scale.
-        if self.expects_unquantized_inputs:
-            hidden_states, block_scale, per_token_scale = (
-                quantize_nvfp4_per_token_input(hidden_states)
-            )
-        else:
-            block_scale, per_token_scale = a1q_scale, None
+        hidden_states, hidden_states_scale, per_token_scale = self._kernel_input(
+            hidden_states, a1q_scale
+        )
         output1_scale_gate_scalar = self.quant_config.g1_alphas
         # With output=None the caller consumes the UnfinalizedMoEOutput itself.
         defer = output is not None and self._uses_post_gemm2_hook(topk_ids.shape[0])
 
         # Invoke kernel.
+        w1_scale, w2_scale = self._weight_scales
         flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe(
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             hidden_states=hidden_states,
-            hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
-                *hidden_states.shape[:-1], -1
-            ),
+            hidden_states_scale=hidden_states_scale,
             gemm1_weights=w1,
-            gemm1_weights_scale=self.quant_config.w1_scale.view(torch.float8_e4m3fn),
+            gemm1_weights_scale=w1_scale,
             gemm1_bias=None,
             gemm1_alpha=self.gemm1_alpha,
             gemm1_beta=self.gemm1_beta,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
             gemm2_weights=w2,
-            gemm2_weights_scale=self.quant_config.w2_scale.view(torch.float8_e4m3fn),
+            gemm2_weights_scale=w2_scale,
             gemm2_bias=None,
             output1_scale_scalar=self.g1_scale_c,
             output1_scale_gate_scalar=output1_scale_gate_scalar,
@@ -584,13 +667,9 @@ class TrtLlmNvFp4ExpertsMonolithic(
             and self.routing_method_type != RoutingMethodType.Llama4
         )
 
-        # Per-token: input is unquantized, quantize it here (see modular apply).
-        if self.expects_unquantized_inputs:
-            hidden_states, block_scale, per_token_scale = (
-                quantize_nvfp4_per_token_input(hidden_states)
-            )
-        else:
-            block_scale, per_token_scale = a1q_scale, None
+        hidden_states, hidden_states_scale, per_token_scale = self._kernel_input(
+            hidden_states, a1q_scale
+        )
 
         output1_scale_gate_scalar = self.quant_config.g1_alphas
 
@@ -603,21 +682,20 @@ class TrtLlmNvFp4ExpertsMonolithic(
         # Invoke kernel.
         # NOTE: Activation padding and output
         # truncation are handled by the MoE runner's
+        w1_scale, w2_scale = self._weight_scales
         flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_moe(
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
             hidden_states=hidden_states,
-            hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
-                *hidden_states.shape[:-1], -1
-            ),
+            hidden_states_scale=hidden_states_scale,
             gemm1_weights=w1,
-            gemm1_weights_scale=self.quant_config.w1_scale.view(torch.float8_e4m3fn),
+            gemm1_weights_scale=w1_scale,
             gemm1_bias=None,
             gemm1_alpha=self.gemm1_alpha,
             gemm1_beta=self.gemm1_beta,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
             gemm2_weights=w2,
-            gemm2_weights_scale=self.quant_config.w2_scale.view(torch.float8_e4m3fn),
+            gemm2_weights_scale=w2_scale,
             gemm2_bias=None,
             output1_scale_scalar=self.g1_scale_c,
             output1_scale_gate_scalar=output1_scale_gate_scalar,
