@@ -858,13 +858,6 @@ class FlashInferBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
-        if (
-            kv_cache_dtype is not None
-            and kv_cache_dtype.startswith("nvfp4")
-            and device_capability.major in (8, 9, 12)
-            and head_size == 64
-        ):
-            return "fa2 prefill misreads an NVFP4 KV cache at head_size 64"
         if use_mm_prefix:
             if kv_cache_dtype not in _MM_PREFIX_KV_DTYPES:
                 return f"mm_prefix is not supported with a {kv_cache_dtype} KV cache"
@@ -1168,8 +1161,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 raise NotImplementedError(
                     "The DCP prefill wrapper cannot read NVFP4 block scales."
                 )
-            if self.nvfp4_fa2 and self.head_dim == 64:
-                raise NotImplementedError("fa2 prefill misreads NVFP4 at head_size 64.")
             if self.nvfp4_trtllm:
                 if (
                     force_use_trtllm_attention() is False
