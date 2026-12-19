@@ -18,13 +18,6 @@ matmuls exact. Prefills with enough queries for their context dequantize it
 once into a bf16 workspace and run the bf16 kernel on it: their queries share
 most rows, so dequantizing per query would redo the same work many times.
 
-When `current_platform.supports_fp8()` is false (for example SM80/SM86),
-Triton uses the integer soft-fp8 conversion. The opt-in FlashInfer path instead
-reads the FP8 rows in place through `qsa_sparse_paged_attention`
-(`sparse_mqa_flashinfer`): decodes and prefills take that one call, with no
-workspace. The Triton kernels remain for DCP, for layers with more than 16
-query heads, and for FlashInfer builds without `kv_row_scales`.
-
 Under decode context parallelism (DCP) each rank caches every N-th
 interleave group of tokens. The indexer already merges its top-k across ranks
 into one global top-k (`DCPTopKMerger`), so each rank attends the selected
@@ -51,11 +44,6 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.models.mistral.mistral5.nvidia.indexer import Mistral5Indexer
 from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
-from vllm.models.mistral.mistral5.nvidia.sparse_mqa_flashinfer import (
-    FP8_ROW_AMAX_CAP,
-    flashinfer_sparse_mqa_fp8_rows,
-    uses_flashinfer_fp8_rows,
-)
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     write_fp8_rows,
@@ -307,9 +295,6 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
                 vllm_config.parallel_config
             )
             self.rows_per_prefill_query = _rows_per_prefill_query(local_heads)
-            self.uses_flashinfer_rows = uses_flashinfer_fp8_rows(
-                local_heads, self.dcp_size
-            )
 
     def build(
         self,
@@ -332,9 +317,8 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
                 self.token_to_req_buffer
             ),
         )
-        # The workspace route reads whole contexts, which DCP shards. FlashInfer
-        # reads the cache rows in place, so every token takes its one call.
-        if not self.is_fp8 or self.dcp_size > 1 or self.uses_flashinfer_rows:
+        # The workspace route reads whole contexts, which DCP shards.
+        if not self.is_fp8 or self.dcp_size > 1:
             return metadata
         assert self.reorder_batch_threshold is not None
         # Decodes always take the FP8 kernel, so CUDA graphs of uniform decode
@@ -485,9 +469,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 "times the DCP size"
             )
         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
-        self.uses_flashinfer_rows = self.is_fp8 and uses_flashinfer_fp8_rows(
-            num_heads, self.dcp_world_size
-        )
         sm100_kernels = (
             _sm100_sparse_mqa_kernels()
             if current_platform.is_cuda()
@@ -500,7 +481,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             bf16_kernel = triton_sparse_mqa_fwd
         self.kernel = bf16_kernel
         self.fp8_kv_cache_scale_floor = 0.0
-        self.fp8_amax_cap = FP8_ROW_AMAX_CAP if self.uses_flashinfer_rows else None
         if self.is_fp8:
             if sm100_kernels is not None:
                 self.kernel = sm100_kernels[1]
@@ -510,10 +490,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 self.dequantize_rows = triton_sparse_mqa_fp8_gather_bf16
             vllm_config = get_current_vllm_config()
             self.prefill_kernel = bf16_kernel
-            # Keep the load-time reservation on the FlashInfer path too. Besides
-            # being counted by the memory profile, this workspace is the sizing
-            # anchor for the indexer profile; skipping it changes allocator
-            # segment layout and can reduce the final KV cache.
             workspace_rows = _prefill_workspace_rows(vllm_config)
             self.workspace_spec = (
                 (workspace_rows, 1, 2 * _HEAD_SIZE),
@@ -567,7 +543,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 kv_cache[:, 0],
                 slot_mapping,
                 scale_floor=self.fp8_kv_cache_scale_floor,
-                amax_cap=self.fp8_amax_cap,
             )
             return
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
@@ -601,17 +576,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         num_tokens = attn_metadata.num_actual_tokens
         query, output = query[:num_tokens], output[:num_tokens]
         topk_indices = cast("Any", layer).topk_indices_buffer[:num_tokens]
-        if self.uses_flashinfer_rows:
-            flashinfer_sparse_mqa_fp8_rows(
-                query,
-                kv_cache[:, 0],
-                topk_indices,
-                attn_metadata.token_to_req[:num_tokens],
-                attn_metadata.block_table,
-                self.scale,
-                output,
-            )
-            return output
         page_size = kv_cache.shape[2]
         rows, block_stride_rows = flat_kv_row_view(kv_cache[:, 0], page_size)
         if self.dcp_world_size > 1:
