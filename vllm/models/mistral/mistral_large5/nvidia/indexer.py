@@ -91,8 +91,13 @@ _SM8X_INDEXER_NUM_HEADS = 8
 def _padded_indexer_num_heads(num_heads: int) -> int:
     """Pad indexer Q head count up to the supported MQA-logits head counts."""
     if has_sm8x_indexer_logits():
+        if num_heads > _SM8X_INDEXER_NUM_HEADS:
+            raise ValueError(
+                f"The SM8x indexer scorers take at most {_SM8X_INDEXER_NUM_HEADS} "
+                f"heads, got index_n_heads={num_heads}"
+            )
         # Zero Q and zero weights make a padded head score exactly zero.
-        return max(num_heads, _SM8X_INDEXER_NUM_HEADS)
+        return _SM8X_INDEXER_NUM_HEADS
     if not is_deep_gemm_supported():
         return num_heads
     return next(
@@ -596,6 +601,11 @@ class MistralLarge5Indexer(nn.Module):
         hidden_size = config.hidden_size
         self.n_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
+        if has_sm8x_indexer_logits() and self.head_dim != 128:
+            raise ValueError(
+                "The SM8x indexer scorers take head_dim 128, got "
+                f"index_head_dim={self.head_dim}"
+            )
         self.topk_tokens = config.index_topk
         self.is_fp8 = getattr(config, "dsa_fp8_indexer", True)
         self.n_heads_padded = (

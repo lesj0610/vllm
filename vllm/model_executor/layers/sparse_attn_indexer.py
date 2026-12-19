@@ -1579,6 +1579,16 @@ class SparseAttnIndexer(CustomOp):
                 self.dcp_direct_topk_max_rows = max_rows
         if (
             current_platform.is_cuda()
+            and current_platform.is_device_capability_family(80)
+            and not has_sm8x_indexer_logits()
+        ):
+            raise RuntimeError(
+                "Sparse Attention Indexer on SM8x requires a FlashInfer build "
+                "with the SM8x DSA indexer scorers "
+                "(flashinfer.experimental.sm80_dsa_indexer)."
+            )
+        if (
+            current_platform.is_cuda()
             and not has_deep_gemm()
             and not has_sm8x_indexer_logits()
         ):
