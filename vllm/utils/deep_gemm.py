@@ -706,7 +706,8 @@ def _sm8x_indexer_logits_impl() -> Callable[..., Any] | None:
     try:
         import flashinfer.experimental.sm80_dsa_indexer  # noqa: F401
         from flashinfer.dsa_indexer import dsa_indexer_logits
-    except ImportError:
+    except ImportError as e:
+        logger.warning("FlashInfer's SM8x DSA indexer scorers are unavailable: %s", e)
         return None
     return dsa_indexer_logits
 

@@ -651,7 +651,8 @@ class MistralLarge5Indexer(nn.Module):
             and current_platform.is_cuda()
             and self.head_dim == 128
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
-            # the fused prep kernels need Triton fp8e4nv, which SM80/SM86 lack
+            # the SM8x scorers take their own uint8-packed FP8 layout, and the
+            # fused prep kernels need Triton fp8e4nv, which SM80/SM86 lack
             and not has_sm8x_indexer_logits()
         )
 
