@@ -4,7 +4,7 @@
 
 import pytest
 
-from vllm.models.mistral.mistral_large5.nvidia import indexer as ml5_indexer
+from vllm.models.mistral.mistral5.nvidia import indexer as ml5_indexer
 from vllm.v1.attention.backends.mla import indexer as mla_indexer
 
 

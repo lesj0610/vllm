@@ -11,8 +11,8 @@ with the hardware path.
 import pytest
 import torch
 
-from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa_triton
-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
+from vllm.models.mistral.mistral5.nvidia import sparse_mqa_triton
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     dequantize_e4m3fn_u8,
     quantize_e4m3fn_u8,

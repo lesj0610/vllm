@@ -19,7 +19,7 @@ import functools
 
 import torch
 
-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     dequantize_e4m3fn_u8,
     use_soft_fp8,
