@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
+    VLLM_USE_FLASHINFER_SPARSE_MQA: bool = False
     VLLM_TRITON_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_TRITON_AUTOTUNE_FORCE: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
@@ -1905,6 +1906,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Allow use of FlashInfer MxInt4 MoE kernels for fused moe ops.
     "VLLM_USE_FLASHINFER_MOE_INT4": lambda: bool(
         int(os.getenv("VLLM_USE_FLASHINFER_MOE_INT4", "0"))
+    ),
+    # Run the fp8_ds_mla sparse MQA attention of Mistral Large 5 on FlashInfer's
+    # SM8x kernel instead of the default Triton path. On platforms without FP8
+    # support the latter uses soft-fp8. Its logit range is not enforced (see
+    # sparse_mqa_flashinfer.py), so it is opt-in.
+    "VLLM_USE_FLASHINFER_SPARSE_MQA": lambda: bool(
+        int(os.getenv("VLLM_USE_FLASHINFER_SPARSE_MQA", "0"))
     ),
     # Split Rubin NVFP4 MoE across locality domains. Requires cuda-bindings >= 13.4,
     # a PyTorch build with torch.cuda.execute_on_streams, and FlashInfer with
