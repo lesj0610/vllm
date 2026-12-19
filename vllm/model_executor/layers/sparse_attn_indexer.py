@@ -66,6 +66,7 @@ from vllm.utils.deep_gemm import (
     fp8_fp4_paged_mqa_logits,
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
+    has_sm8x_indexer_logits,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
@@ -1203,6 +1204,16 @@ def sparse_attn_indexer(
                 padded_q_scale = pack_seq_triton(
                     q_scale[:num_decode_tokens], decode_lens, pad_value=0
                 )
+            elif has_sm8x_indexer_logits():
+                # The SM8x scorers need zeroed padding slots, but the FP8 pack
+                # pads -inf (and Triton lacks fp8e4nv on SM80/SM86): pack the
+                # raw bytes, where a zero byte is +0.0.
+                padded_q_quant_decode_tokens = pack_seq_triton(
+                    q_quant[:num_decode_tokens].view(torch.uint8),
+                    decode_lens,
+                    pad_value=0,
+                ).view(q_quant.dtype)
+                padded_q_scale = None
             else:
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens
@@ -1566,7 +1577,11 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
+        if (
+            current_platform.is_cuda()
+            and not has_deep_gemm()
+            and not has_sm8x_indexer_logits()
+        ):
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
                 "the current vLLM environment."
@@ -1578,10 +1593,13 @@ class SparseAttnIndexer(CustomOp):
                 _UNPACK_SEQ_TRITON_KERNEL,
             )
 
-            pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
+            # Must match the decode padding, which packs the FP8 queries as
+            # raw bytes for the SM8x scorers.
+            pack_bytes = use_fp4_cache or has_sm8x_indexer_logits()
+            pack_dtype = torch.uint8 if pack_bytes else current_platform.fp8_dtype()
             _PACK_SEQ_TRITON_KERNEL.register_warmup(
                 dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
+                pad_value=0 if pack_bytes else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 

@@ -30,7 +30,11 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
+from vllm.utils.deep_gemm import (
+    has_sm8x_indexer_logits,
+    is_deep_gemm_supported,
+    mqa_logits_use_mx_scales,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -79,8 +83,16 @@ def _max_prefill_buffer_size(
     return max_model_len * max(1, (latent_bytes // entry_bytes) * factor)
 
 
+# Head count of FlashInfer's SM8x indexer scorers (`kH` in
+# csrc/dsa_indexer_sm80, `HEADS` in flashinfer.experimental.sm80_dsa_indexer).
+_SM8X_INDEXER_NUM_HEADS = 8
+
+
 def _padded_indexer_num_heads(num_heads: int) -> int:
-    """Pad indexer Q head count up to DeepGEMM's supported MQA-logits counts."""
+    """Pad indexer Q head count up to the supported MQA-logits head counts."""
+    if has_sm8x_indexer_logits():
+        # Zero Q and zero weights make a padded head score exactly zero.
+        return max(num_heads, _SM8X_INDEXER_NUM_HEADS)
     if not is_deep_gemm_supported():
         return num_heads
     return next(
@@ -629,6 +641,8 @@ class MistralLarge5Indexer(nn.Module):
             and current_platform.is_cuda()
             and self.head_dim == 128
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            # the fused prep kernels need Triton fp8e4nv, which SM80/SM86 lack
+            and not has_sm8x_indexer_logits()
         )
 
         cache_head_dim, cache_dtype = indexer_cache_row(config)

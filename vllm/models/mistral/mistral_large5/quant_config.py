@@ -37,7 +37,9 @@ class MistralLarge5QuantConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        # The MXFP4 experts and MXFP8 linears run on SM80+ through FlashInfer's
+        # SM8x kernels and Marlin; the backends reject what they cannot serve.
+        return 80
 
     @staticmethod
     def get_config_filenames() -> list[str]:
