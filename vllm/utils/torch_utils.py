@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
 import contextlib
+import ctypes
 import os
 import random
 import sys
@@ -363,6 +364,53 @@ def guard_cuda_initialization():
             del os.environ["CUDA_VISIBLE_DEVICES"]
         else:
             os.environ["CUDA_VISIBLE_DEVICES"] = old_value
+
+
+# c10's numeric log levels: INFO=0, WARNING=1, ERROR=2, FATAL=3.
+_C10_LOG_LEVEL_ERROR = 2
+
+
+def _c10_log_level_flag() -> ctypes.c_int | None:
+    """c10's runtime minimum log level, on the torch releases that log every
+    recoverable cudaMalloc failure as a warning; None elsewhere."""
+    if (
+        "TORCH_CPP_LOG_LEVEL" in os.environ
+        or not is_torch_equal_or_newer("2.13.0.dev")
+        or is_torch_equal_or_newer("2.15.0.dev")
+    ):
+        return None
+    libc10 = os.path.join(os.path.dirname(torch.__file__), "lib", "libc10.so")
+    try:
+        # RTLD_NOLOAD: only the copy torch already loaded, never a second one.
+        lib = ctypes.CDLL(libc10, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
+        return ctypes.c_int.in_dll(lib, "FLAGS_caffe2_log_level")
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def quiet_recoverable_cuda_oom_warnings():
+    """Hide torch's per-attempt cudaMalloc OOM warning within the block.
+
+    torch 2.13 and 2.14 log "memory allocation failed with OOM" as a C++
+    warning on every failed cudaMalloc, including the ones the caching
+    allocator recovers from by releasing its cache and retrying. Weight
+    processing on a GPU packed by gpu_memory_utilization takes that path
+    thousands of times. torch 2.15 demotes the message to INFO
+    (pytorch/pytorch#193195); until the pin reaches it, raise c10's log level
+    to ERROR here. An unrecovered OOM still raises torch.OutOfMemoryError, and
+    setting TORCH_CPP_LOG_LEVEL keeps torch's own logging.
+    """
+    flag = _c10_log_level_flag()
+    if flag is None or flag.value >= _C10_LOG_LEVEL_ERROR:
+        yield
+        return
+    saved = flag.value
+    flag.value = _C10_LOG_LEVEL_ERROR
+    try:
+        yield
+    finally:
+        flag.value = saved
 
 
 def get_dtype_size(dtype: torch.dtype) -> int:
