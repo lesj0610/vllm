@@ -66,6 +66,13 @@ HOPPER_MXFP4_BF16_AVAILABLE = (
     and has_flashinfer()
 )
 
+FLASHINFER_MXFP4_SM80_AVAILABLE = (
+    current_platform.is_cuda()
+    and current_platform.has_device_capability(80)
+    and not current_platform.has_device_capability(100)
+    and has_flashinfer()
+)
+
 # ROCm platform and dependencies
 ROCM_AVAILABLE = current_platform.is_rocm()
 ROCM_TRITON_KERNELS_AVAILABLE = False
@@ -1445,6 +1452,11 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
         interleaved_scales.append(scale.clone())
         return scale
 
+    # The native layouts (test_flashinfer_mxfp4_sm80 covers the packed weights).
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4._runs_on_sm80_kernels",
+        lambda backend: False,
+    )
     monkeypatch.setattr("flashinfer.block_scale_interleave", record_scale_interleave)
     monkeypatch.setattr(
         "flashinfer.fused_moe.interleave_moe_weights_for_sm90_mixed_gemm",
@@ -1487,6 +1499,135 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     assert len(interleaved_scales) == 2
     torch.testing.assert_close(interleaved_scales[0], expected_w13_scale)
     torch.testing.assert_close(interleaved_scales[1], w2_scale)
+
+
+@pytest.mark.parametrize("moe_backend", ["flashinfer_trtllm", "flashinfer_cutlass"])
+@pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.skipif(
+    not FLASHINFER_MXFP4_SM80_AVAILABLE,
+    reason="FlashInfer runs MXFP4 MoE on packed weights from SM80 to SM90",
+)
+def test_flashinfer_mxfp4_sm80(monkeypatch, workspace_init, moe_backend, mxfp8):
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+    from vllm.model_executor.utils import replace_parameter
+
+    native = current_platform.has_device_capability(90) and not mxfp8
+    if moe_backend == "flashinfer_cutlass" and native:
+        pytest.skip("SM90 runs the CUTLASS W4A16 natively")
+    num_experts, topk, size, num_tokens = 8, 4, 2880, 32
+    act_key = kMxfp8Dynamic if mxfp8 else None
+    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=size,
+        intermediate_size=size,
+        activation=MoEActivation.SWIGLUOAI,
+    )
+    moe_config.routing_method = RoutingMethodType.Renormalize
+    moe_config.moe_backend = moe_backend
+    backend, experts_cls = mxfp4_oracle.select_mxfp4_moe_backend(moe_config, act_key)
+
+    torch.manual_seed(0)
+    w13, w2 = (
+        torch.randint(0, 256, (num_experts, rows, size // 2), dtype=torch.uint8)
+        for rows in (2 * size, size)
+    )
+    w13_scale, w2_scale = (
+        torch.randint(118, 123, (*w.shape[:-1], size // 32), dtype=torch.uint8)
+        for w in (w13, w2)
+    )
+    w13, w2, w13_scale, w2_scale = (t.cuda() for t in (w13, w2, w13_scale, w2_scale))
+    # w13 rows and bias interleave gate (even) and up (odd), as in gpt-oss
+    w13_bias = torch.randn(num_experts, 2 * size, device="cuda", dtype=torch.bfloat16)
+    w2_bias = torch.randn(num_experts, size, device="cuda", dtype=torch.bfloat16)
+    hidden_states = torch.randn(num_tokens, size, device="cuda", dtype=torch.bfloat16)
+    # BF16 values, as the TRT-LLM routing reads them
+    router_logits = (
+        torch.randn(num_tokens, num_experts, device="cuda").bfloat16().float()
+    )
+
+    w13_ref = mxfp4_dequantize(w13, w13_scale)
+    w2_ref = mxfp4_dequantize(w2, w2_scale)
+    ref = torch.cat(
+        [
+            reference_moe(
+                router_logits[i : i + 4],
+                topk,
+                num_experts,
+                hidden_states[i : i + 4].float(),
+                w13_ref,
+                w13_bias.float(),
+                w2_ref,
+                w2_bias.float(),
+                1.702,
+                1.0,
+                7.0,
+                "bf16",
+                use_interleaved_layout=True,
+            )
+            for i in range(0, num_tokens, 4)  # bounds the gathered weights
+        ]
+    )
+    del w13_ref, w2_ref
+
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    converted = mxfp4_oracle.convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        backend, layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
+    )
+    for name, tensor in zip(
+        ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"),
+        converted,
+    ):
+        replace_parameter(layer, name, tensor)
+    quant_config = mxfp4_oracle.make_mxfp4_moe_quant_config(
+        backend,
+        w1_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        gemm1_alpha=1.702,
+        gemm1_beta=1.0,
+        swiglu_limit=7.0,
+        w1_bias=converted[4],
+        w2_bias=converted[5],
+        layer=layer,
+    )
+    kernel = mxfp4_oracle.make_mxfp4_moe_kernel(
+        quant_config, moe_config, experts_cls, backend
+    )
+    kernel.fused_experts.process_weights_after_loading(layer)
+
+    common = dict(
+        activation=MoEActivation.SWIGLUOAI,
+        global_num_experts=num_experts,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    if kernel.is_monolithic:
+        out = kernel.apply_monolithic(
+            hidden_states,
+            layer.w13_weight,
+            layer.w2_weight,
+            router_logits,
+            routing_sink=None,
+            **common,
+        )
+    else:
+        topk_logits, topk_ids = router_logits.topk(topk, dim=-1)
+        out = kernel.apply(
+            hidden_states=hidden_states,
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            topk_weights=topk_logits.softmax(dim=-1),
+            topk_ids=topk_ids.to(torch.int32),
+            **common,
+        )
+    check_accuracy(ref, out, atol=0, rtol=0.3, percent=0.8)
 
 
 def test_gpt_oss_quant_config_supplies_clamped_swiglu_params():
