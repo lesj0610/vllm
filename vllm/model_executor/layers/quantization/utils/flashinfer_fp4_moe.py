@@ -644,3 +644,16 @@ def prepare_nvfp4_moe_layer_for_fi_sm80(
     w13_scale, w2_scale = packed["w1"], packed["w2"]
 
     return w13, w13_scale, w13_scale_2, a13_scale, w2, w2_scale, w2_scale_2, a2_scale
+
+
+def release_nvfp4_sm80_weights(
+    layer: torch.nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Release the weights the packed weights hold too (FlashInfer below SM100), and
+    return meta tensors of their shapes, all FlashInfer then reads of them."""
+    shapes = []
+    for name in ("w13_weight", "w2_weight"):
+        weight = getattr(layer, name)
+        shapes.append(torch.empty(weight.shape, dtype=weight.dtype, device="meta"))
+        replace_parameter(layer, name, weight.new_empty(0))
+    return shapes[0], shapes[1]

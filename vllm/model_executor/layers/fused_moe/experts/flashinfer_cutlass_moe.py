@@ -16,6 +16,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    release_nvfp4_sm80_weights,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_type,
     swap_w13_to_w31,
@@ -165,10 +168,20 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         "fake_input_scale",
     )
 
+    # Weight-shaped meta tensors, once FP4 packed weights hold the weights.
+    _weight_shapes: tuple[torch.Tensor, torch.Tensor] | None
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.quant_config.use_nvfp4_w4a4:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
+        # Below SM100 the FP4 packed weights hold the weights too (MXFP4's, with their
+        # global scales as the alphas, are all but SM90's W4A16).
+        if not current_platform.has_device_capability(100) and (
+            self.weight_quant_dtype == "nvfp4"
+            or (self.weight_quant_dtype == "mxfp4" and self.g1_alphas is not None)
+        ):
+            self._weight_shapes = release_nvfp4_sm80_weights(layer)
 
     def __init__(
         self,
@@ -198,6 +211,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         # - pass per-block weight scales to the kernel
         # - skip input activation quantization (kernel applies scaling)
         self.use_deepseek_fp8_block_scale = quant_config.is_block_quantized
+        self._weight_shapes = None
 
         def _per_expert(value: float | None) -> torch.Tensor | None:
             if value is None:
@@ -357,6 +371,17 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
+    def moe_problem_size(
+        self,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[int, int, int, int, int]:
+        if self._weight_shapes is not None:
+            w1, w2 = self._weight_shapes
+        return super().moe_problem_size(a1, w1, w2, topk_ids)
+
     def workspace_shapes(
         self,
         M: int,
@@ -413,6 +438,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool | None,
     ):
+        if self._weight_shapes is not None:
+            w1, w2 = self._weight_shapes
         quant_scales = None
         fc1_expert_weights = None
         fc2_expert_weights = None
