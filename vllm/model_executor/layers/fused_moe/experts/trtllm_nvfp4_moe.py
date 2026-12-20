@@ -35,7 +35,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    flashinfer_nvfp4_4over6_from_env,
+    has_flashinfer_nvfp4_sm80_moe,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 logger = init_logger(__name__)
 
@@ -65,6 +69,15 @@ class TrtLlmNvFp4ExpertsBase:
             and activation_key == kNvfp4DynamicToken
         ):
             return False, "SWIGLUSTEP requires per-tensor NVFP4 activation scales"
+        if (
+            activation_key == kNvfp4Dynamic
+            and not current_platform.has_device_capability(100)
+            and flashinfer_nvfp4_4over6_from_env()
+        ):
+            # The SM80 kernels apply 4over6 to per-token activations only.
+            return False, (
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
+            )
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -170,6 +183,17 @@ class TrtLlmNvFp4ExpertsBase:
             clamp,
         )
 
+    @property
+    def _weight_scales(self) -> tuple[torch.Tensor, torch.Tensor]:
+        w1_scale = self.quant_config.w1_scale
+        w2_scale = self.quant_config.w2_scale
+        assert w1_scale is not None and w2_scale is not None
+        # Below SM100 they are packed weights (prepare_sm80_nvfp4_weights); the
+        # SM100 kernels read E4M3 bytes.
+        if not current_platform.has_device_capability(100):
+            return w1_scale, w2_scale
+        return w1_scale.view(torch.float8_e4m3fn), w2_scale.view(torch.float8_e4m3fn)
+
     def _compute_g1_scale_c(self) -> torch.Tensor:
         assert self.quant_config.g1_alphas is not None
         assert self.quant_config.a2_gscale is not None
@@ -225,12 +249,15 @@ class TrtLlmNvFp4ExpertsBase:
 
     @staticmethod
     def _supports_current_device() -> bool:
-        """Supports only Blackwell-family GPUs."""
+        """Supports SM80 to SM10x; below SM100 FlashInfer runs the MoE on
+        packed weights."""
         p = current_platform
         return (
             p.is_cuda()
-            and p.is_device_capability_family(100)
+            and p.has_device_capability(80)
+            and not p.has_device_capability(110)
             and has_flashinfer_trtllm_fused_moe()
+            and (p.has_device_capability(100) or has_flashinfer_nvfp4_sm80_moe())
         )
 
     @staticmethod
@@ -385,6 +412,7 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         defer = output is not None and self._uses_post_gemm2_hook(topk_ids.shape[0])
 
         # Invoke kernel.
+        w1_scale, w2_scale = self._weight_scales
         flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe(
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
@@ -393,13 +421,13 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
                 *hidden_states.shape[:-1], -1
             ),
             gemm1_weights=w1,
-            gemm1_weights_scale=self.quant_config.w1_scale.view(torch.float8_e4m3fn),
+            gemm1_weights_scale=w1_scale,
             gemm1_bias=None,
             gemm1_alpha=self.gemm1_alpha,
             gemm1_beta=self.gemm1_beta,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
             gemm2_weights=w2,
-            gemm2_weights_scale=self.quant_config.w2_scale.view(torch.float8_e4m3fn),
+            gemm2_weights_scale=w2_scale,
             gemm2_bias=None,
             output1_scale_scalar=self.g1_scale_c,
             output1_scale_gate_scalar=output1_scale_gate_scalar,
@@ -603,6 +631,7 @@ class TrtLlmNvFp4ExpertsMonolithic(
         # Invoke kernel.
         # NOTE: Activation padding and output
         # truncation are handled by the MoE runner's
+        w1_scale, w2_scale = self._weight_scales
         flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_moe(
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
@@ -611,13 +640,13 @@ class TrtLlmNvFp4ExpertsMonolithic(
                 *hidden_states.shape[:-1], -1
             ),
             gemm1_weights=w1,
-            gemm1_weights_scale=self.quant_config.w1_scale.view(torch.float8_e4m3fn),
+            gemm1_weights_scale=w1_scale,
             gemm1_bias=None,
             gemm1_alpha=self.gemm1_alpha,
             gemm1_beta=self.gemm1_beta,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
             gemm2_weights=w2,
-            gemm2_weights_scale=self.quant_config.w2_scale.view(torch.float8_e4m3fn),
+            gemm2_weights_scale=w2_scale,
             gemm2_bias=None,
             output1_scale_scalar=self.g1_scale_c,
             output1_scale_gate_scalar=output1_scale_gate_scalar,

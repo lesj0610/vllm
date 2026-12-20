@@ -775,6 +775,35 @@ def has_flashinfer_cutlass_fused_moe() -> bool:
     return True
 
 
+def _has_flashinfer_sm80_moe(fmt: str, runners: tuple[str, ...]) -> bool:
+    if not has_flashinfer_moe():
+        return False
+    mod = _get_submodule("flashinfer.fused_moe")
+    return mod is not None and all(
+        hasattr(mod, name) for name in (f"prepare_sm80_{fmt}_weights", *runners)
+    )
+
+
+@functools.cache
+def has_flashinfer_nvfp4_sm80_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run its SM80 NVFP4 MoE, which
+    run the NVFP4 MoE below SM100."""
+    return _has_flashinfer_sm80_moe("nvfp4", ("SM80Nvfp4Runner", "SM80Nvfp4Bf16Runner"))
+
+
+def flashinfer_nvfp4_4over6_from_env() -> bool:
+    """Return `True` if FlashInfer's FLASHINFER_NVFP4_4OVER6* environment
+    selects the NVFP4 4over6 recipe, which its activation quantizers apply
+    when a call passes no recipe."""
+    if not has_flashinfer():
+        return False
+    from flashinfer.quantization.nvfp4_quantization_utils import (
+        current_nvfp4_4over6_config,
+    )
+
+    return current_nvfp4_4over6_config() is not None
+
+
 @functools.cache
 def has_flashinfer_cutedsl_grouped_gemm_nt_masked() -> bool:
     """Return `True` if FlashInfer CUTLASS fused MoE is available."""

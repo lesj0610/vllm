@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for FlashInfer CuTeDSL NVFP4 MoE."""
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -34,27 +35,26 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (
     FlashInferCuteDSLExperts,
+    _below_sm100,
 )
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     make_nvfp4_moe_quant_config,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    prepare_nvfp4_moe_layer_for_fi_sm80,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     quantize_nvfp4_per_token_input,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_cutedsl_moe_nvfp4
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
 
-if not has_flashinfer_cutedsl_moe_nvfp4() or not (
-    current_platform.is_device_capability_family(100)
-):
+if not FlashInferCuteDSLExperts._supports_current_device():
     pytest.skip(
-        "Requires FlashInfer CuTeDSL NVFP4 MoE on SM100",
+        "Requires FlashInfer CuTeDSL NVFP4 MoE on this device",
         allow_module_level=True,
     )
 
@@ -264,12 +264,24 @@ def test_flashinfer_cutedsl_fp4_moe(
             in_dtype=dtype,
             routing_method=RoutingMethodType.TopK,
             max_num_tokens=next_power_of_2(m),
+            swiglu_limit=limit,
+            swiglu_alpha=alpha,
+            swiglu_beta=beta,
         )
         fake_layer = torch.nn.Module()
         fake_layer.activation = activation
         fake_layer.moe_config = moe_config
         a1_scale = torch.ones(1, device="cuda", dtype=torch.float32)
         a2_scale = torch.ones(1, device="cuda", dtype=torch.float32)
+        # Below SM100 FlashInfer runs on packed weights.
+        prepare = (
+            partial(
+                prepare_nvfp4_moe_layer_for_fi_sm80,
+                NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+            )
+            if _below_sm100()
+            else prepare_nvfp4_moe_layer_for_flashinfer_cutedsl
+        )
         (
             w1_cutedsl,
             w1_scale_cutedsl,
@@ -279,7 +291,7 @@ def test_flashinfer_cutedsl_fp4_moe(
             w2_scale_cutedsl,
             w2_alpha,
             a2_scale,
-        ) = prepare_nvfp4_moe_layer_for_flashinfer_cutedsl(
+        ) = prepare(
             layer=fake_layer,
             w13=w1_q.clone(),
             w13_scale=w1_scale,
@@ -290,13 +302,17 @@ def test_flashinfer_cutedsl_fp4_moe(
             w2_scale_2=(1.0 / w2_global_scale),
             a2_scale=a2_scale,
         )
-        # I=192 must remain unpadded for gated experts, but become 256 for
-        # non-gated experts. The reference below uses the checkpoint shapes.
-        expected_n = n if activation.is_gated else (n + 127) // 128 * 128
+        # I=192 must remain unpadded for gated experts. From SM100 on it
+        # becomes 256 for non-gated experts and the hidden size a multiple of
+        # 256; the SM80 kernels below SM100 take both as they are (multiples of 16).
+        # The reference below uses the checkpoint shapes.
+        expected_n = (
+            n if activation.is_gated or _below_sm100() else (n + 127) // 128 * 128
+        )
         assert moe_config.intermediate_size_per_partition == expected_n
         assert w1_cutedsl.shape[1] == expected_n * (2 if activation.is_gated else 1)
         assert w2_cutedsl.shape[2] * 2 == expected_n
-        expected_k = (k + 255) // 256 * 256
+        expected_k = k if _below_sm100() else (k + 255) // 256 * 256
         assert moe_config.hidden_dim == expected_k
         assert moe_config.hidden_dim_unpadded == k
         assert w1_cutedsl.shape[2] * 2 == expected_k
@@ -462,6 +478,8 @@ def test_localization_arguments_initialized_after_loading(
 ):
     import vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe as mod
 
+    # Localization splits a multi-die SM100 device.
+    monkeypatch.setattr(mod, "_below_sm100", lambda: False)
     scale = torch.ones(1)
     config = FusedMoEConfig(
         num_experts=2,
