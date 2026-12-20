@@ -714,6 +714,33 @@ def has_flashinfer_bf16_fp4() -> bool:
 
 
 @functools.cache
+def has_flashinfer_sm8x_fp4_dense() -> bool:
+    """Return `True` if FlashInfer has the SM8x NVFP4 dense GEMM that quantizes
+    the activation in its prep."""
+    sm8x = _get_submodule("flashinfer.gemm.fp4_dense_sm8x")
+    return sm8x is not None and hasattr(sm8x, "sm8x_mm_fp4_quantize_a")
+
+
+@functools.cache
+def is_flashinfer_fp4_gemm_supported(
+    backend: str, compute_capability: int, weight_only: bool = False
+) -> bool:
+    """Return whether FlashInfer's NVFP4 GEMM (`mm_fp4`, or `mm_bf16_fp4` when
+    `weight_only`) reports `backend` for `compute_capability`."""
+    if not has_flashinfer():
+        return False
+    try:
+        mod = importlib.import_module("flashinfer.gemm")
+        gemm = getattr(mod, "mm_bf16_fp4" if weight_only else "mm_fp4", None)
+        backend_supported = getattr(gemm, "is_backend_supported", None)
+        if not callable(backend_supported):
+            return False
+        return bool(backend_supported(backend, compute_capability))
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+@functools.cache
 def has_flashinfer_recurrent_kda() -> bool:
     """Return whether FlashInfer recurrent KDA prefill is available."""
     if not has_flashinfer():
@@ -773,6 +800,50 @@ def has_flashinfer_cutlass_fused_moe() -> bool:
         if not mod or not hasattr(mod, attr_name):
             return False
     return True
+
+
+def _has_flashinfer_sm80_moe(fmt: str, runners: tuple[str, ...]) -> bool:
+    if not has_flashinfer_moe():
+        return False
+    mod = _get_submodule("flashinfer.fused_moe")
+    return mod is not None and all(
+        hasattr(mod, name) for name in (f"prepare_sm80_{fmt}_weights", *runners)
+    )
+
+
+@functools.cache
+def has_flashinfer_nvfp4_sm80_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run its SM80 NVFP4 MoE, which
+    run the NVFP4 MoE below SM100."""
+    return _has_flashinfer_sm80_moe("nvfp4", ("SM80Nvfp4Runner", "SM80Nvfp4Bf16Runner"))
+
+
+def flashinfer_nvfp4_4over6_from_env() -> bool:
+    """Return `True` if FlashInfer's FLASHINFER_NVFP4_4OVER6* environment
+    selects the NVFP4 4over6 recipe, which its activation quantizers apply
+    when a call passes no recipe."""
+    if not has_flashinfer():
+        return False
+    from flashinfer.quantization.nvfp4_quantization_utils import (
+        current_nvfp4_4over6_config,
+    )
+
+    return current_nvfp4_4over6_config() is not None
+
+
+@functools.cache
+def has_flashinfer_mxfp4_sm80_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run its SM80 MXFP4 MoE, which
+    run the MXFP4 MoE below SM100 (but SM90's W4A16)."""
+    return _has_flashinfer_sm80_moe("mxfp4", ("SM80Mxfp4Runner",))
+
+
+@functools.cache
+def has_flashinfer_cutedsl_fused_moe() -> bool:
+    """Return `True` if FlashInfer exposes `cute_dsl_fused_moe`, which it only
+    publishes when its CuTe-DSL imports succeed."""
+    mod = _get_submodule("flashinfer.fused_moe")
+    return mod is not None and hasattr(mod, "cute_dsl_fused_moe")
 
 
 @functools.cache
@@ -1171,6 +1242,47 @@ if has_flashinfer():
     )
     flashinfer_mm_bf16_fp4 = eager_bypass_custom_op(
         "flashinfer_mm_bf16_fp4", _flashinfer_mm_bf16_fp4
+    )
+
+    def _flashinfer_sm8x_mm_fp4_quantize_a(
+        a: torch.Tensor,
+        a_global_scale: torch.Tensor,
+        b: torch.Tensor,
+        b_descale: torch.Tensor,
+        alpha: torch.Tensor,
+        nvfp4_4over6_code: int,
+    ) -> torch.Tensor:
+        from flashinfer.gemm.fp4_dense_sm8x import sm8x_mm_fp4_quantize_a
+        from flashinfer.quantization.nvfp4_quantization_utils import (
+            nvfp4_4over6_from_code,
+        )
+
+        return sm8x_mm_fp4_quantize_a(
+            a,
+            a_global_scale,
+            b,
+            b_descale,
+            alpha,
+            nvfp4_4over6=nvfp4_4over6_from_code(nvfp4_4over6_code),
+        )
+
+    def _flashinfer_sm8x_mm_fp4_quantize_a_fake(
+        a: torch.Tensor,
+        a_global_scale: torch.Tensor,
+        b: torch.Tensor,
+        b_descale: torch.Tensor,
+        alpha: torch.Tensor,
+        nvfp4_4over6_code: int,
+    ) -> torch.Tensor:
+        return a.new_empty((a.shape[0], b.shape[1]))
+
+    direct_register_custom_op(
+        op_name="flashinfer_sm8x_mm_fp4_quantize_a",
+        op_func=_flashinfer_sm8x_mm_fp4_quantize_a,
+        fake_impl=_flashinfer_sm8x_mm_fp4_quantize_a_fake,
+    )
+    flashinfer_sm8x_mm_fp4_quantize_a = eager_bypass_custom_op(
+        "flashinfer_sm8x_mm_fp4_quantize_a", _flashinfer_sm8x_mm_fp4_quantize_a
     )
 
     def _flashinfer_mxfp4_quantize(
