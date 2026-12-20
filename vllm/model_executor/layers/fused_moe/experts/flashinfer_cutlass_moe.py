@@ -260,10 +260,11 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         # Only the MXFP4 path passes the expert biases to the kernel.
         if moe_config.has_bias and weight_key != kMxfp4Static:
             return False, "kernel supports expert bias only with mxfp4 weights"
-        # MXFP4 W4A16 is verified with BF16 only (apply asserts it).
-        if (weight_key, activation_key) == (kMxfp4Static, None) and (
-            moe_config.in_dtype != torch.bfloat16
-        ):
+        # FP4 W4A16 is verified with BF16 only (MXFP4's apply asserts it).
+        if (weight_key, activation_key) in [
+            (kNvfp4Static, None),
+            (kMxfp4Static, None),
+        ] and (moe_config.in_dtype != torch.bfloat16):
             return False, f"FP4 W4A16 does not support {moe_config.in_dtype}"
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
@@ -294,7 +295,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         if not p.has_device_capability(100):
             # FlashInfer runs the FP4 MoE below SM100 on packed weights, which its
             # install must provide (but for SM90's native MXFP4 W4A16).
-            if scheme == (kNvfp4Static, kNvfp4Dynamic):
+            if scheme in [(kNvfp4Static, kNvfp4Dynamic), (kNvfp4Static, None)]:
                 return has_flashinfer_nvfp4_sm80_moe()
             if scheme == (kMxfp4Static, kMxfp8Dynamic) or (
                 scheme == (kMxfp4Static, None) and not p.has_device_capability(90)
@@ -481,6 +482,19 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             if self._quantizes_nvfp4_input:
                 # The SM80 kernels quantize the 16-bit input as they route it.
                 assert a1q_scale is None and hidden_states.dtype == self.out_dtype
+        elif self.quant_config.use_nvfp4_w4a16:
+            # The weight scales alone (packed weights and global per GEMM) keep the
+            # activations 16-bit.
+            assert self.w1_scale is not None and self.w2_scale is not None
+            quant_scales = [
+                self.w1_scale,
+                self.g1_alphas,
+                self.w2_scale,
+                self.g2_alphas,
+            ]
+            a1q_scale = None
+            fc1_expert_weights = w1.view(torch.long)
+            fc2_expert_weights = w2.view(torch.long)
         elif self.weight_quant_dtype == "mxfp4":
             assert self.w1_scale is not None and self.w2_scale is not None
             assert w1.is_contiguous() and w2.is_contiguous()

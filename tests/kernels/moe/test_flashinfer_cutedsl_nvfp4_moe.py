@@ -179,6 +179,7 @@ def _dequantize_nvfp4_linear(
 )
 @pytest.mark.parametrize("activation,alpha,beta,limit", _ACT_CASES)
 @pytest.mark.parametrize("per_token_activation", [False, True])
+@pytest.mark.parametrize("w4a16", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("localization", ["off", "retain", "free"])
 @torch.inference_mode()
@@ -193,6 +194,7 @@ def test_flashinfer_cutedsl_fp4_moe(
     beta: float | None,
     limit: float | None,
     per_token_activation: bool,
+    w4a16: bool,
     dtype: torch.dtype,
     localization: str,
     monkeypatch,
@@ -201,6 +203,10 @@ def test_flashinfer_cutedsl_fp4_moe(
     import vllm.distributed.localization as loc
     import vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe as mod
 
+    if w4a16 and (
+        per_token_activation or dtype != torch.bfloat16 or not _below_sm100()
+    ):
+        pytest.skip("FlashInfer runs BF16 NVFP4 W4A16 MoE below SM100")
     if current_platform.is_device_capability(107) and per_token_activation:
         pytest.skip("Rubin CuTeDSL MoE does not support per-token activation scales")
     if current_platform.is_device_capability(107) and (
@@ -271,8 +277,9 @@ def test_flashinfer_cutedsl_fp4_moe(
         fake_layer = torch.nn.Module()
         fake_layer.activation = activation
         fake_layer.moe_config = moe_config
-        a1_scale = torch.ones(1, device="cuda", dtype=torch.float32)
-        a2_scale = torch.ones(1, device="cuda", dtype=torch.float32)
+        # With 16-bit activations the activation scales must go unused.
+        a1_scale = torch.full((1,), 0.5 if w4a16 else 1.0, device="cuda")
+        a2_scale = torch.full((1,), 0.5 if w4a16 else 1.0, device="cuda")
         # Below SM100 FlashInfer runs on packed weights.
         prepare = (
             partial(
@@ -330,6 +337,7 @@ def test_flashinfer_cutedsl_fp4_moe(
             swiglu_alpha=alpha,
             swiglu_beta=beta,
             swiglu_limit=limit,
+            use_a16=w4a16,
         )
 
         if resources is not None and activation.is_gated:
@@ -411,23 +419,28 @@ def test_flashinfer_cutedsl_fp4_moe(
         torch.accelerator.synchronize()
         torch.testing.assert_close(captured_output, cutedsl_output)
 
-        a_global_scale = torch.ones(1, device="cuda", dtype=torch.float32)
-        if per_token_activation:
-            a_q, a_scale, a_row_scale = quantize_nvfp4_per_token_input(hidden_states)
+        if w4a16:
+            a_in_dtype = hidden_states
         else:
-            a_q, a_scale = ops.scaled_fp4_quant(
-                hidden_states,
+            a_global_scale = torch.ones(1, device="cuda", dtype=torch.float32)
+            if per_token_activation:
+                a_q, a_scale, a_row_scale = quantize_nvfp4_per_token_input(
+                    hidden_states
+                )
+            else:
+                a_q, a_scale = ops.scaled_fp4_quant(
+                    hidden_states,
+                    a_global_scale,
+                    is_sf_swizzled_layout=False,
+                )
+            a_in_dtype = _dequantize_nvfp4_linear(
+                a_q,
+                a_scale,
                 a_global_scale,
-                is_sf_swizzled_layout=False,
+                dtype=dtype,
             )
-        a_in_dtype = _dequantize_nvfp4_linear(
-            a_q,
-            a_scale,
-            a_global_scale,
-            dtype=dtype,
-        )
-        if per_token_activation:
-            a_in_dtype = (a_in_dtype.float() * a_row_scale.view(-1, 1)).to(dtype)
+            if per_token_activation:
+                a_in_dtype = (a_in_dtype.float() * a_row_scale.view(-1, 1)).to(dtype)
 
         w1_d = torch.empty((e, w1_rows, k), device="cuda", dtype=dtype)
         w2_d = torch.empty((e, k, n), device="cuda", dtype=dtype)
