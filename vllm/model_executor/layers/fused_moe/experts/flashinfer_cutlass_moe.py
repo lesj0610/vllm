@@ -34,6 +34,7 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cutlass_fused_moe,
     has_flashinfer_cutlass_fused_moe,
+    has_flashinfer_mxfp4_sm80_moe,
     has_flashinfer_nvfp4_sm80_moe,
 )
 
@@ -241,6 +242,11 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         # Only the MXFP4 path passes the expert biases to the kernel.
         if moe_config.has_bias and weight_key != kMxfp4Static:
             return False, "kernel supports expert bias only with mxfp4 weights"
+        # MXFP4 W4A16 is verified with BF16 only (apply asserts it).
+        if (weight_key, activation_key) == (kMxfp4Static, None) and (
+            moe_config.in_dtype != torch.bfloat16
+        ):
+            return False, f"FP4 W4A16 does not support {moe_config.in_dtype}"
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -267,11 +273,15 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
     ) -> bool:
         p = current_platform
         scheme = (weight_key, activation_key)
-        if not p.has_device_capability(100) and scheme == (
-            kNvfp4Static,
-            kNvfp4Dynamic,
-        ):
-            return has_flashinfer_nvfp4_sm80_moe()
+        if not p.has_device_capability(100):
+            # FlashInfer runs the FP4 MoE below SM100 on packed weights, which its
+            # install must provide (but for SM90's native MXFP4 W4A16).
+            if scheme == (kNvfp4Static, kNvfp4Dynamic):
+                return has_flashinfer_nvfp4_sm80_moe()
+            if scheme == (kMxfp4Static, kMxfp8Dynamic) or (
+                scheme == (kMxfp4Static, None) and not p.has_device_capability(90)
+            ):
+                return has_flashinfer_mxfp4_sm80_moe()
         # The following are supported by FlashInferExperts:
         return (
             # unquantized and fp8 static per-tensor on 9.0+
@@ -475,6 +485,15 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 ]
                 a1q_scale = None
                 use_w4_group_scaling = True
+            if self.g1_alphas is not None:
+                # Packed weights (below SM100 but SM90's W4A16): the global scales are
+                # the alphas.
+                quant_scales = [
+                    self.w1_scale,
+                    self.g1_alphas,
+                    self.w2_scale,
+                    self.g2_alphas,
+                ]
 
         elif self.use_deepseek_fp8_block_scale:
             # FP8 block-scale path: provide block-scale weights, omit a1q_scale
