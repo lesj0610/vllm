@@ -714,6 +714,14 @@ def has_flashinfer_bf16_fp4() -> bool:
 
 
 @functools.cache
+def has_flashinfer_sm8x_fp4_dense() -> bool:
+    """Return `True` if FlashInfer has the SM8x NVFP4 dense GEMM that quantizes
+    the activation in its prep."""
+    sm8x = _get_submodule("flashinfer.gemm.fp4_dense_sm8x")
+    return sm8x is not None and hasattr(sm8x, "sm8x_mm_fp4_quantize_a")
+
+
+@functools.cache
 def is_flashinfer_fp4_gemm_supported(
     backend: str, compute_capability: int, weight_only: bool = False
 ) -> bool:
@@ -1190,6 +1198,47 @@ if has_flashinfer():
     )
     flashinfer_mm_bf16_fp4 = eager_bypass_custom_op(
         "flashinfer_mm_bf16_fp4", _flashinfer_mm_bf16_fp4
+    )
+
+    def _flashinfer_sm8x_mm_fp4_quantize_a(
+        a: torch.Tensor,
+        a_global_scale: torch.Tensor,
+        b: torch.Tensor,
+        b_descale: torch.Tensor,
+        alpha: torch.Tensor,
+        nvfp4_4over6_code: int,
+    ) -> torch.Tensor:
+        from flashinfer.gemm.fp4_dense_sm8x import sm8x_mm_fp4_quantize_a
+        from flashinfer.quantization.nvfp4_quantization_utils import (
+            nvfp4_4over6_from_code,
+        )
+
+        return sm8x_mm_fp4_quantize_a(
+            a,
+            a_global_scale,
+            b,
+            b_descale,
+            alpha,
+            nvfp4_4over6=nvfp4_4over6_from_code(nvfp4_4over6_code),
+        )
+
+    def _flashinfer_sm8x_mm_fp4_quantize_a_fake(
+        a: torch.Tensor,
+        a_global_scale: torch.Tensor,
+        b: torch.Tensor,
+        b_descale: torch.Tensor,
+        alpha: torch.Tensor,
+        nvfp4_4over6_code: int,
+    ) -> torch.Tensor:
+        return a.new_empty((a.shape[0], b.shape[1]))
+
+    direct_register_custom_op(
+        op_name="flashinfer_sm8x_mm_fp4_quantize_a",
+        op_func=_flashinfer_sm8x_mm_fp4_quantize_a,
+        fake_impl=_flashinfer_sm8x_mm_fp4_quantize_a_fake,
+    )
+    flashinfer_sm8x_mm_fp4_quantize_a = eager_bypass_custom_op(
+        "flashinfer_sm8x_mm_fp4_quantize_a", _flashinfer_sm8x_mm_fp4_quantize_a
     )
 
     def _flashinfer_mxfp4_quantize(
