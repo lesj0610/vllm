@@ -982,6 +982,9 @@ class MuseGlimmerVisionEncoder(nn.Module):
             raise ValueError(
                 "MuseGlimmer vision layer_types must match num_hidden_layers"
             )
+        self._has_sparse_layers = any(
+            layer_type != "full_attention" for layer_type in self.layer_types
+        )
         if self.head_dim % 4:
             raise ValueError("MuseGlimmer vision head dimension must be divisible by 4")
 
@@ -1197,27 +1200,34 @@ class MuseGlimmerVisionEncoder(nn.Module):
         pooled_chunks: list[torch.Tensor] = []
         pooled_grids: list[tuple[int, int]] = []
         offset = 0
-        for grid_height, grid_width in grids:
+        for (grid_height, grid_width), run in itertools.groupby(grids):
             if grid_height % pool_factor or grid_width % pool_factor:
                 raise ValueError(
                     f"MuseGlimmer video patch grid ({grid_height}, {grid_width}) "
                     f"must be divisible by pool_factor={pool_factor}"
                 )
-            n = grid_height * grid_width
+            run_len = sum(1 for _ in run)
+            area = grid_height * grid_width
+            run_patches = run_len * area
             ph = grid_height // pool_factor
             pw = grid_width // pool_factor
             chunk = (
-                hidden_states[offset : offset + n]
-                .view(ph, pool_factor, pw, pool_factor, dim)
+                hidden_states[offset : offset + run_patches]
+                .view(run_len, ph, pool_factor, pw, pool_factor, dim)
                 .float()
-                .mean(dim=(1, 3))
+                .mean(dim=(2, 4))
                 .to(hidden_states.dtype)
                 .reshape(-1, dim)
             )
             pooled_chunks.append(chunk)
-            pooled_grids.append((ph, pw))
-            offset += n
-        return torch.cat(pooled_chunks, dim=0), pooled_grids
+            pooled_grids.extend([(ph, pw)] * run_len)
+            offset += run_patches
+        pooled = (
+            pooled_chunks[0]
+            if len(pooled_chunks) == 1
+            else torch.cat(pooled_chunks, dim=0)
+        )
+        return pooled, pooled_grids
 
     def _forward_chunk(
         self,
@@ -1336,17 +1346,30 @@ class MuseGlimmerVisionEncoder(nn.Module):
         shuffle_cache: dict[tuple[int, int], np.ndarray] = {}
         shuffle_orders: list[np.ndarray] = []
         post_offset = 0
-        for grid_height, grid_width in post_grids:
+        for (grid_height, grid_width), run in itertools.groupby(post_grids):
             order = shuffle_cache.get((grid_height, grid_width))
             if order is None:
                 order = self._get_pixel_shuffle_order(grid_height, grid_width)
                 shuffle_cache[(grid_height, grid_width)] = order
-            shuffle_orders.append(post_offset + order)
-            post_offset += grid_height * grid_width
+            run_len = sum(1 for _ in run)
+            area = grid_height * grid_width
+            if run_len == 1:
+                shuffle_orders.append(post_offset + order)
+            else:
+                offsets = (
+                    np.arange(run_len, dtype=order.dtype)[:, None] * area + post_offset
+                )
+                shuffle_orders.append((offsets + order[None, :]).reshape(-1))
+            post_offset += run_len * area
 
+        shuffle_order = (
+            shuffle_orders[0]
+            if len(shuffle_orders) == 1
+            else np.concatenate(shuffle_orders)
+        )
         return self._pixel_shuffle_downsample(
             hidden_states,
-            async_tensor_h2d(np.concatenate(shuffle_orders), device=device),
+            async_tensor_h2d(shuffle_order, device=device),
         )
 
     def forward(
@@ -1357,9 +1380,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
     ) -> torch.Tensor:
         device = self.conv1_linear.weight.device
         dtype = self.conv1_linear.weight.dtype
-        has_sparse_layers = any(
-            layer_type != "full_attention" for layer_type in self.layer_types
-        )
+        has_sparse_layers = self._has_sparse_layers
 
         # Each temporal group of an image or video is encoded independently;
         # chunk long videos along temporal-group boundaries to bound peak VRAM
