@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.b12x_moe import (
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     nvfp4_swizzled_scale_to_cutedsl_mma_view,
     prepare_nvfp4_moe_layer_for_fi_or_cutlass,
+    prepare_nvfp4_moe_layer_for_fi_sm80,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -43,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -80,6 +82,17 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
     NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
     NvFp4MoeBackend.FLASHINFER_B12X,
 ]
+
+
+def runs_on_sm80_kernels(backend: NvFp4MoeBackend) -> bool:
+    """Whether FlashInfer runs the backend on packed weights (software kernels): below
+    SM100. The packed weights hold the weights too, so its experts release them
+    (`release_nvfp4_sm80_weights`), which direct reload cannot allow."""
+    return backend in (
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        NvFp4MoeBackend.FLASHINFER_CUTLASS,
+        NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+    ) and not current_platform.has_device_capability(100)
 
 
 def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
@@ -392,7 +405,31 @@ def convert_to_nvfp4_moe_kernel_format(
         num_experts = w13.shape[0]
         a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
         a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
-    if nvfp4_backend == NvFp4MoeBackend.B12X:
+    if runs_on_sm80_kernels(nvfp4_backend):
+        # Below SM100 FlashInfer runs these on packed weights.
+        assert a13_scale is not None and a2_scale is not None
+        (
+            w13,
+            w13_scale,
+            w13_scale_2,
+            a13_scale,
+            w2,
+            w2_scale,
+            w2_scale_2,
+            a2_scale,
+        ) = prepare_nvfp4_moe_layer_for_fi_sm80(
+            backend=nvfp4_backend,
+            layer=layer,
+            w13=w13,
+            w13_scale=w13_scale,
+            w13_scale_2=w13_scale_2,
+            a13_scale=a13_scale,
+            w2=w2,
+            w2_scale=w2_scale,
+            w2_scale_2=w2_scale_2,
+            a2_scale=a2_scale,
+        )
+    elif nvfp4_backend == NvFp4MoeBackend.B12X:
         if a13_scale is None or a2_scale is None:
             raise ValueError("b12x NVFP4 MoE requires activation scales")
         (
@@ -580,6 +617,14 @@ def make_nvfp4_moe_quant_config(
     use_a16: bool = False,
 ) -> FusedMoEQuantConfig:
     use_a16 = _use_a16(backend, use_a16)
+    # Packed weights prepared below SM100 (prepare_sm80_nvfp4_weights) are read
+    # as is.
+    if (
+        backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
+        and w13_scale.dtype == torch.float8_e4m3fn
+    ):
+        w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
+        w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
     if backend == NvFp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.fused_moe import RoutedExperts
         from vllm.model_executor.layers.quantization.utils.humming import (
@@ -617,10 +662,6 @@ def make_nvfp4_moe_quant_config(
             gemm1_beta=swiglu_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
-
-    if backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
-        w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
-        w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
 
     a1_gscale = 1.0 / a13_scale
     a2_gscale = 1.0 / a2_scale
