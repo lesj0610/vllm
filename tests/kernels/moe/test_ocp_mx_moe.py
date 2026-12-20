@@ -5233,3 +5233,69 @@ def test_aiter_ep_local_routing_matches_global(module, routing: str) -> None:
         )
         torch.testing.assert_close(local_weight, torch.where(owned, global_weight, 0))
         torch.testing.assert_close(gate_valid.bool(), owned)
+
+
+def test_cutedsl_mxfp4_bf16_sm80_selection_and_sm100_rejection(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_mxfp4_moe as mod,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        _backend_activation_key,
+        _get_priority_backends,
+        _runs_on_sm80_kernels,
+        make_mxfp4_moe_quant_config,
+        map_mxfp4_backend,
+        releases_checkpoint_weights,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Static,
+        kMxfp8Dynamic,
+    )
+
+    cls = mod.FlashInferCuteDSLMxfp4Experts
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap <= 80
+    )
+
+    pb = _get_priority_backends()
+    assert pb.index(Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16) < pb.index(
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8
+    )
+    assert (
+        _backend_activation_key(Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16) is None
+    )
+    assert map_mxfp4_backend("flashinfer_cutedsl") == [
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ]
+    assert _runs_on_sm80_kernels(Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16)
+    assert releases_checkpoint_weights(Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16)
+
+    dummy = torch.nn.Module()
+    dummy.w13_weight_scale_2 = torch.ones(1)
+    dummy.w2_weight_scale_2 = torch.ones(1)
+    qc = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
+        w1_scale=torch.empty(1),
+        w2_scale=torch.empty(1),
+        layer=dummy,
+    )
+    assert qc is not None
+    assert qc.quant_dtype is None
+    assert qc.g1_alphas is dummy.w13_weight_scale_2
+    assert qc.g2_alphas is dummy.w2_weight_scale_2
+
+    assert cls._supports_quant_scheme(kMxfp4Static, None) is True
+    assert cls._supports_quant_scheme(kMxfp4Static, kMxfp8Dynamic) is True
+
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap <= 100
+    )
+    assert not _runs_on_sm80_kernels(Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16)
+    assert cls._supports_quant_scheme(kMxfp4Static, None) is False
+    assert cls._supports_quant_scheme(kMxfp4Static, kMxfp8Dynamic) is True

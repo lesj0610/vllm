@@ -812,6 +812,14 @@ def has_flashinfer_mxfp4_sm80_moe() -> bool:
 
 
 @functools.cache
+def has_flashinfer_cutedsl_fused_moe() -> bool:
+    """Return `True` if FlashInfer exposes `cute_dsl_fused_moe`, which it only
+    publishes when its CuTe-DSL imports succeed."""
+    mod = _get_submodule("flashinfer.fused_moe")
+    return mod is not None and hasattr(mod, "cute_dsl_fused_moe")
+
+
+@functools.cache
 def has_flashinfer_cutedsl_grouped_gemm_nt_masked() -> bool:
     """Return `True` if FlashInfer CUTLASS fused MoE is available."""
     if not has_flashinfer_cutedsl():
