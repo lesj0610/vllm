@@ -724,13 +724,34 @@ def make_nvfp4_moe_kernel(
     if csf_scales:
         extra_kwargs["csf_scales"] = True
 
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (  # noqa: E501
+        FlashInferExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+        TrtLlmNvFp4ExpertsBase,
+    )
+
+    # Experts that quantize the input themselves take it 16-bit through
+    # all2all, by the same test as their expects_unquantized_inputs.
+    unquantized_input = (
+        per_token_activation
+        or (
+            issubclass(experts_cls, TrtLlmNvFp4ExpertsBase)
+            and experts_cls.quantizes_static_input(moe_config)
+        )
+        or (
+            issubclass(experts_cls, FlashInferExperts)
+            and experts_cls.quantizes_nvfp4_input(moe_quant_config)
+        )
+    )
+
     return make_moe_kernel(
         moe_quant_config,
         moe_config,
         experts_cls,
         routing_tables,
         prepare_finalize_kwargs={
-            "input_dtype": moe_config.in_dtype if per_token_activation else None
+            "input_dtype": moe_config.in_dtype if unquantized_input else None
         },
         experts_kwargs=extra_kwargs,
     )

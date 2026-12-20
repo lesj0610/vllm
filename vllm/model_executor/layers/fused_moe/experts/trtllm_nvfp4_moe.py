@@ -304,9 +304,51 @@ class TrtLlmNvFp4ExpertsBase:
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
 
+    @staticmethod
+    def quantizes_static_input(moe_config: FusedMoEConfig) -> bool:
+        """Below SM100 the SM80 kernels quantize the BF16 input under the static
+        global scale as they route it, in place of a separate quantization
+        node. The NVFP4 oracle sizes the all2all payload from this too."""
+        return moe_config.in_dtype == torch.bfloat16 and not (
+            current_platform.has_device_capability(100)
+        )
+
+    @property
+    def _quantizes_static_input(self) -> bool:
+        return not self.per_token_activation and self.quantizes_static_input(
+            self.moe_config
+        )
+
     @property
     def expects_unquantized_inputs(self) -> bool:
-        return self.per_token_activation
+        return self.per_token_activation or self._quantizes_static_input
+
+    def _kernel_input(
+        self, hidden_states: torch.Tensor, a1q_scale: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """The hidden states, their scale and per-token scales for the kernel."""
+        if self.per_token_activation:
+            # Per-token: quantize here (deferred from prepare).
+            hidden_states, block_scale, per_token_scale = (
+                quantize_nvfp4_per_token_input(hidden_states)
+            )
+        elif self._quantizes_static_input:
+            # BF16 input with the static global scale, FP32 [1].
+            a1_gscale = self.quant_config.a1_gscale
+            assert a1q_scale is None and a1_gscale is not None
+            assert hidden_states.dtype == torch.bfloat16
+            return hidden_states, a1_gscale.reshape(-1)[:1].float(), None
+        else:
+            # Quantized in prepare() with the static global scale.
+            assert a1q_scale is not None
+            block_scale, per_token_scale = a1q_scale, None
+        return (
+            hidden_states,
+            block_scale.view(torch.float8_e4m3fn).reshape(
+                *hidden_states.shape[:-1], -1
+            ),
+            per_token_scale,
+        )
 
     def _get_chunk_size(self) -> int:
         MAX_GRID_Y = 65535
@@ -399,14 +441,9 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         assert self.quant_config.w1_scale is not None
         assert self.quant_config.w2_scale is not None
 
-        # Per-token: input is unquantized, quantize it here. Otherwise it was
-        # already quantized in prepare() with the static global scale.
-        if self.expects_unquantized_inputs:
-            hidden_states, block_scale, per_token_scale = (
-                quantize_nvfp4_per_token_input(hidden_states)
-            )
-        else:
-            block_scale, per_token_scale = a1q_scale, None
+        hidden_states, hidden_states_scale, per_token_scale = self._kernel_input(
+            hidden_states, a1q_scale
+        )
         output1_scale_gate_scalar = self.quant_config.g1_alphas
         # With output=None the caller consumes the UnfinalizedMoEOutput itself.
         defer = output is not None and self._uses_post_gemm2_hook(topk_ids.shape[0])
@@ -417,9 +454,7 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             hidden_states=hidden_states,
-            hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
-                *hidden_states.shape[:-1], -1
-            ),
+            hidden_states_scale=hidden_states_scale,
             gemm1_weights=w1,
             gemm1_weights_scale=w1_scale,
             gemm1_bias=None,
@@ -612,13 +647,9 @@ class TrtLlmNvFp4ExpertsMonolithic(
             and self.routing_method_type != RoutingMethodType.Llama4
         )
 
-        # Per-token: input is unquantized, quantize it here (see modular apply).
-        if self.expects_unquantized_inputs:
-            hidden_states, block_scale, per_token_scale = (
-                quantize_nvfp4_per_token_input(hidden_states)
-            )
-        else:
-            block_scale, per_token_scale = a1q_scale, None
+        hidden_states, hidden_states_scale, per_token_scale = self._kernel_input(
+            hidden_states, a1q_scale
+        )
 
         output1_scale_gate_scalar = self.quant_config.g1_alphas
 
@@ -636,9 +667,7 @@ class TrtLlmNvFp4ExpertsMonolithic(
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
             hidden_states=hidden_states,
-            hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
-                *hidden_states.shape[:-1], -1
-            ),
+            hidden_states_scale=hidden_states_scale,
             gemm1_weights=w1,
             gemm1_weights_scale=w1_scale,
             gemm1_bias=None,

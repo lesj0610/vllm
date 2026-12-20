@@ -527,7 +527,8 @@ def test_trtllm_fp4_moe_padding_robust(
         a_poison[m:] = float("nan")
 
         def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-            if per_token_activation:
+            # Per-token, and static below SM100, the experts take BF16 input.
+            if kernel.fused_experts.expects_unquantized_inputs:
                 return x, None
             assert quant_config.a1_gscale is not None
             return ops.scaled_fp4_quant(
