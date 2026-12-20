@@ -110,7 +110,8 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer CUTLASS backends
     FLASHINFER_CUTLASS_MXFP4_MXFP8 = "FLASHINFER_CUTLASS_MXFP4_MXFP8"
     FLASHINFER_CUTLASS_MXFP4_BF16 = "FLASHINFER_CUTLASS_MXFP4_BF16"
-    # FlashInfer CuTe-DSL backend
+    # FlashInfer CuTe-DSL backends
+    FLASHINFER_CUTEDSL_MXFP4_BF16 = "FLASHINFER_CUTEDSL_MXFP4_BF16"
     FLASHINFER_CUTEDSL_MXFP4_MXFP8 = "FLASHINFER_CUTEDSL_MXFP4_MXFP8"
     # vLLM's own CUTLASS W4A4 kernel (not the FlashInfer CUTLASS ones above)
     CUTLASS_MXFP4_MXFP4 = "CUTLASS_MXFP4_MXFP4"
@@ -229,7 +230,10 @@ def backend_to_kernel_cls(
 
         return [FlashInferExperts]
 
-    elif backend == Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8:
+    elif backend in (
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ):
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
             FlashInferCuteDSLMxfp4Experts,
         )
@@ -391,7 +395,10 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
-        "flashinfer_cutedsl": [Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8],
+        "flashinfer_cutedsl": [
+            Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
+            Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+        ],
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
@@ -433,7 +440,8 @@ def _runs_on_sm80_kernels(backend: Mxfp4MoeBackend) -> bool:
         return False
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
-        # FlashInfer's SM8x body of cute_dsl_fused_moe (W4A8); SM90 has none.
+        # FlashInfer's SM8x body of cute_dsl_fused_moe (W4A16/W4A8); SM90 has none.
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         return not p.has_device_capability(90)
@@ -518,6 +526,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         return [Mxfp4MoeBackend.ZEN_CPU, Mxfp4MoeBackend.CPU]
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
         Mxfp4MoeBackend.DEEPGEMM_MXFP4,
         # TRITON_UNFUSED has bug with MTP support
@@ -1092,6 +1101,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     elif backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         intermediate_size = round_up(intermediate_size, 128)
@@ -2145,6 +2155,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.TRITON_UNFUSED,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,

@@ -263,7 +263,7 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
         self,
         output: torch.Tensor,
         x: torch.Tensor,
-        x_sf: torch.Tensor,
+        x_sf: torch.Tensor | None,
         ids: torch.Tensor,
         routing_weights: torch.Tensor,
         w1: torch.Tensor,
@@ -299,7 +299,7 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             activation_type=activation_to_flashinfer_int(
                 MoEActivation.CLAMPED_RELU2_NO_MUL
             ),
-            quant_mode="w4a8",
+            quant_mode="w4a16" if x_sf is None else "w4a8",
             clamped_relu2_limit=self.clamped_relu2_limit,
             swap_ab=self._weight_shapes is None,  # SM100's only
             tactic=pick_tactic(self._tactics, x.shape[0]),
@@ -333,7 +333,9 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
     def _supports_quant_scheme(
         weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
-        return (weight_key, activation_key) == (kMxfp4Static, kMxfp8Dynamic)
+        if (weight_key, activation_key) == (kMxfp4Static, kMxfp8Dynamic):
+            return True
+        return _below_sm90() and (weight_key, activation_key) == (kMxfp4Static, None)
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -403,16 +405,25 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
         assert not apply_router_weight_on_input, (
             "CuTe MXFP4 experts apply routing weights after GEMM2"
         )
-        assert hidden_states.dtype == torch.float8_e4m3fn, (
-            "CuTe MXFP4 experts require MXFP8-quantized inputs"
-        )
-        assert a1q_scale is not None, "MXFP8 input block scales are required"
+        if a1q_scale is None:
+            assert self._weight_shapes is not None, (
+                "CuTe MXFP4 BF16 activations are only supported on SM80-SM89"
+            )
+            assert hidden_states.dtype == torch.bfloat16, (
+                "CuTe MXFP4 W4A16 requires bfloat16 hidden states"
+            )
+            x_sf = None
+        else:
+            assert hidden_states.dtype == torch.float8_e4m3fn, (
+                "CuTe MXFP4 experts require MXFP8-quantized inputs"
+            )
+            x_sf = a1q_scale.view(torch.uint8).reshape(hidden_states.shape[0], -1)
         assert isinstance(self.w1_scale, torch.Tensor), "Missing GEMM1 MXFP4 scales"
         assert isinstance(self.w2_scale, torch.Tensor), "Missing GEMM2 MXFP4 scales"
         self._run(
             output,
             hidden_states,
-            a1q_scale.view(torch.uint8).reshape(hidden_states.shape[0], -1),
+            x_sf,
             topk_ids.to(torch.int32),
             topk_weights.float(),
             w1,
