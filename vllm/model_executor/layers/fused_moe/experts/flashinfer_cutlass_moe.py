@@ -223,9 +223,27 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 dtype=torch.float32,
             )
 
+    @staticmethod
+    def quantizes_nvfp4_input(quant_config: FusedMoEQuantConfig) -> bool:
+        """Below SM100 the SM80 NVFP4 kernels quantize the 16-bit input as they
+        route it, in place of a separate quantization node. Like the GEMM2
+        input's, their recipe follows FlashInfer's FLASHINFER_NVFP4_4OVER6*
+        environment. The NVFP4 oracle sizes the all2all payload from this
+        too."""
+        return (
+            quant_config.quant_dtype == "nvfp4"
+            and not current_platform.has_device_capability(100)
+        )
+
+    @property
+    def _quantizes_nvfp4_input(self) -> bool:
+        return self.quantizes_nvfp4_input(self.quant_config)
+
     @property
     def expects_unquantized_inputs(self) -> bool:
-        return self.quant_config.use_fp8_w8a8 and self.quant_config.is_block_quantized
+        return (
+            self.quant_config.use_fp8_w8a8 and self.quant_config.is_block_quantized
+        ) or self._quantizes_nvfp4_input
 
     @staticmethod
     def _supports_expert_bias() -> bool:
@@ -370,7 +388,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         workspace2 = (0,)
         # For NVFP4, the output is stored in a packed int8 format,
         # so the actual hidden dim is 2x the size of K here.
-        output_shape = (M, K * 2 if self.quant_dtype == "nvfp4" else K)
+        packed = self.quant_dtype == "nvfp4" and not self.expects_unquantized_inputs
+        output_shape = (M, K * 2 if packed else K)
         # The workspace is determined by `aq`, since it comes after any
         # potential communication op and is involved in the expert computation.
         return (workspace1, workspace2, output_shape)
@@ -439,19 +458,29 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 s.view(torch.int32) if s.dtype == torch.float8_e4m3fn else s
                 for s in (self.w1_scale, self.w2_scale)
             )
+            # The activation global scales repeat one value for every expert.
+            # Below SM100 FlashInfer takes them as scalars to restore each input
+            # token once, rather than each of its expert rows.
+            a1_gscale, a2_gscale = self.a1_gscale, self.a2_gscale
+            if not current_platform.has_device_capability(100):
+                assert a1_gscale is not None and a2_gscale is not None
+                a1_gscale, a2_gscale = a1_gscale[0], a2_gscale[0]
             # Flashinfer CUTLASS kernel takes scalar global scales,
             # min because inv_scale.
             quant_scales = [
-                self.a1_gscale,
+                a1_gscale,
                 w1_scale,
                 self.g1_alphas,
-                self.a2_gscale,
+                a2_gscale,
                 w2_scale,
                 self.g2_alphas,
             ]
             # FlashInfer API requires weight to be long for nvfp4
             fc1_expert_weights = w1.view(torch.long)
             fc2_expert_weights = w2.view(torch.long)
+            if self._quantizes_nvfp4_input:
+                # The SM80 kernels quantize the 16-bit input as they route it.
+                assert a1q_scale is None and hidden_states.dtype == self.out_dtype
         elif self.weight_quant_dtype == "mxfp4":
             assert self.w1_scale is not None and self.w2_scale is not None
             assert w1.is_contiguous() and w2.is_contiguous()
