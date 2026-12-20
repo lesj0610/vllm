@@ -16,6 +16,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    release_nvfp4_sm80_weights,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
     activation_to_flashinfer_int,
@@ -106,11 +109,16 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         self.autotune_use_cuda_graph = moe_config.max_capture_size > 0
         self._localized_kwargs: dict = {}
         self.w4a16 = quant_config.use_nvfp4_w4a16
+        # Weight-shaped meta tensors, once packed weights hold the weights.
+        self._weight_shapes: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if not self.w4a16:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
+        # Below SM100 the packed weights hold the weights too.
+        if _below_sm100():
+            self._weight_shapes = release_nvfp4_sm80_weights(layer)
         self._localized_kwargs = {}
         res = get_localized_resources()
         shards = getattr(layer, "localized_shards", None)
@@ -237,6 +245,17 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
     def expects_unquantized_inputs(self) -> bool:
         return self.per_token_activation or self.w4a16
 
+    def moe_problem_size(
+        self,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[int, int, int, int, int]:
+        if self._weight_shapes is not None:
+            w1, w2 = self._weight_shapes
+        return super().moe_problem_size(a1, w1, w2, topk_ids)
+
     def workspace_shapes(
         self,
         M: int,
@@ -275,6 +294,8 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
     ):
         assert self.w1_scale is not None
         assert self.w2_scale is not None
+        if self._weight_shapes is not None:
+            w1, w2 = self._weight_shapes
 
         if self.w4a16:
             block_scale = per_token_scale = fc2_input_scale = None

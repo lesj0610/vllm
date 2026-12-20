@@ -150,6 +150,8 @@ def _prepare_weights(
 def _make_trtllm_fp4_moe_kernel(
     moe_config: FusedMoEConfig,
     quant_config: FusedMoEQuantConfig,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
     per_token_activation: bool = False,
 ) -> mk.FusedMoEKernel:
     experts = TrtLlmNvFp4ExpertsModular(
@@ -169,6 +171,9 @@ def _make_trtllm_fp4_moe_kernel(
     fake_layer.w2_weight_scale_2 = quant_config.g2_alphas
     fake_layer.w13_input_scale = torch.ones_like(quant_config.g1_alphas)
     fake_layer.w2_input_scale = torch.ones_like(quant_config.g2_alphas)
+    # Below SM100 the experts release these, as the packed weights hold them too.
+    fake_layer.w13_weight = torch.nn.Parameter(w1, requires_grad=False)
+    fake_layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
     experts.process_weights_after_loading(fake_layer)
     return mk.FusedMoEKernel(
         maybe_make_prepare_finalize(
@@ -316,6 +321,8 @@ def test_trtllm_fp4_moe_no_graph(
         trtllm_experts = _make_trtllm_fp4_moe_kernel(
             moe_config,
             quant_config,
+            w1_q,
+            w2_q,
             per_token_activation=per_token_activation,
         )
         if activation == MoEActivation.SITU:
@@ -509,6 +516,8 @@ def test_trtllm_fp4_moe_padding_robust(
         kernel = _make_trtllm_fp4_moe_kernel(
             moe_config,
             quant_config,
+            w1_q,
+            w2_q,
             per_token_activation=per_token_activation,
         )
 
@@ -583,7 +592,7 @@ def test_trtllm_fp4_moe_reprocess_does_not_refold_swiglu_params():
     with set_current_vllm_config(
         VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
     ):
-        _, _, quant_config = make_test_quant_config(
+        w1_q, w2_q, quant_config = make_test_quant_config(
             e,
             n,
             k,
@@ -619,6 +628,8 @@ def test_trtllm_fp4_moe_reprocess_does_not_refold_swiglu_params():
         layer.w2_weight_scale_2 = quant_config.g2_alphas
         layer.w13_input_scale = torch.ones_like(g1_alphas)
         layer.w2_input_scale = torch.ones_like(g1_alphas)
+        layer.w13_weight = torch.nn.Parameter(w1_q, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_q, requires_grad=False)
 
         for new_alphas in (0.5, 0.25):
             g1_alphas.fill_(new_alphas)
@@ -674,7 +685,7 @@ def test_trtllm_fp4_moe_deferred_finalize(
         )
         if not current_platform.has_device_capability(100):
             w1_q, w2_q = _prepare_weights(w1_q, w2_q, quant_config, MoEActivation.SILU)
-        kernel = _make_trtllm_fp4_moe_kernel(moe_config, quant_config)
+        kernel = _make_trtllm_fp4_moe_kernel(moe_config, quant_config, w1_q, w2_q)
 
         check_deferred_moe_finalize(
             moe_config,

@@ -373,6 +373,13 @@ def test_flashinfer_cutedsl_fp4_moe(
         experts = FlashInferCuteDSLExperts(
             moe_config, quant_config, per_token_activation=per_token_activation
         )
+        for name, param in (
+            ("w13_weight", w1_cutedsl),
+            ("w13_weight_scale", w1_scale_cutedsl),
+            ("w2_weight", w2_cutedsl),
+            ("w2_weight_scale", w2_scale_cutedsl),
+        ):
+            setattr(fake_layer, name, torch.nn.Parameter(param, requires_grad=False))
         fake_layer.w13_weight_scale_2 = w1_alpha
         fake_layer.w2_weight_scale_2 = w2_alpha
         fake_layer.w13_input_scale = a1_scale
@@ -397,8 +404,8 @@ def test_flashinfer_cutedsl_fp4_moe(
         def run():
             out = cutedsl_experts.apply(
                 hidden_states=padded_hidden_states,
-                w1=w1_cutedsl,
-                w2=w2_cutedsl,
+                w1=fake_layer.w13_weight,
+                w2=fake_layer.w2_weight,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
                 activation=activation,
