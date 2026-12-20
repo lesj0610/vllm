@@ -805,6 +805,13 @@ def flashinfer_nvfp4_4over6_from_env() -> bool:
 
 
 @functools.cache
+def has_flashinfer_mxfp4_sm80_moe() -> bool:
+    """Return `True` if FlashInfer can prepare and run its SM80 MXFP4 MoE, which
+    run the MXFP4 MoE below SM100 (but SM90's W4A16)."""
+    return _has_flashinfer_sm80_moe("mxfp4", ("SM80Mxfp4Runner",))
+
+
+@functools.cache
 def has_flashinfer_cutedsl_grouped_gemm_nt_masked() -> bool:
     """Return `True` if FlashInfer CUTLASS fused MoE is available."""
     if not has_flashinfer_cutedsl():
