@@ -138,6 +138,29 @@ def test_module_skip_tied_weights(tie: bool):
         assert torch.all(mod.lm_head.weight[:VOCAB_SIZE] == 2.0)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("weight_dtype", "param_dtype", "warns"),
+    [
+        (torch.float32, torch.bfloat16, False),
+        (torch.bfloat16, torch.float32, False),
+        (torch.float32, torch.float16, True),
+        (torch.float16, torch.bfloat16, True),
+    ],
+)
+def test_dtype_mismatch_warning(caplog_vllm, weight_dtype, param_dtype, warns):
+    """fp32 checkpoint weights served in bf16 and exact widenings load
+    without a warning; other mismatches still warn."""
+    mod = torch.nn.Module()
+    mod.norm = torch.nn.Parameter(torch.zeros(4, dtype=param_dtype))
+    weights = [("norm", torch.ones(4, dtype=weight_dtype))]
+
+    AutoWeightsLoader(mod).load_weights(iter(weights))
+
+    assert torch.all(mod.norm == 1)
+    assert ("Attempted to load weight" in caplog_vllm.text) == warns
+
+
 class ModuleWithSharedParam(torch.nn.Module):
     """Mimics an MoE router shared between the MLP and its fused experts."""
 

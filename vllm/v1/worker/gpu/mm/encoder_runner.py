@@ -19,7 +19,11 @@ from vllm.multimodal.utils import (
     set_mm_embedding_modality,
 )
 from vllm.utils.mem_utils import format_gib
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.utils.torch_utils import (
+    PIN_MEMORY,
+    async_tensor_h2d,
+    quiet_recoverable_cuda_oom_warnings,
+)
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.utils import (
     EncoderTimingStats,
@@ -189,24 +193,29 @@ class EncoderRunner:
         # batches as possible. The returned outputs are restored to input order.
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
         encoder_outputs: list[torch.Tensor] = []
-        for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
-        ):
-            cg_manager = self.cudagraph_manager
-            cudagraph_output = (
-                cg_manager.execute(mm_kwargs_batch)
-                if cg_manager is not None
-                and cg_manager.is_captured()
-                and cg_manager.supports_batch(modality, mm_kwargs_batch)
-                else None
-            )
-            batch_outputs = (
-                cudagraph_output
-                if cudagraph_output is not None
-                else self.model.embed_multimodal(**mm_kwargs_batch)
-            )
-            sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
-            encoder_outputs.extend(batch_outputs)
+        with quiet_recoverable_cuda_oom_warnings():
+            for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
+                [mm_kwargs[i] for i in order],
+                device=self.device,
+                pin_memory=PIN_MEMORY,
+            ):
+                cg_manager = self.cudagraph_manager
+                cudagraph_output = (
+                    cg_manager.execute(mm_kwargs_batch)
+                    if cg_manager is not None
+                    and cg_manager.is_captured()
+                    and cg_manager.supports_batch(modality, mm_kwargs_batch)
+                    else None
+                )
+                batch_outputs = (
+                    cudagraph_output
+                    if cudagraph_output is not None
+                    else self.model.embed_multimodal(**mm_kwargs_batch)
+                )
+                sanity_check_mm_encoder_outputs(
+                    batch_outputs, expected_num_items=num_items
+                )
+                encoder_outputs.extend(batch_outputs)
         return [encoder_outputs[i] for i in np.argsort(order)]
 
     @contextmanager

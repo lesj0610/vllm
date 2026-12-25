@@ -115,6 +115,7 @@ from vllm.utils.mem_utils import (
 )
 from vllm.utils.torch_utils import (
     current_stream,
+    quiet_recoverable_cuda_oom_warnings,
     set_random_seed,
     set_torch_threads_for_runtime,
 )
@@ -722,7 +723,10 @@ class Worker(WorkerBase):
             )
             self.model_share_engine.pull_before_load()
 
-        with set_current_vllm_config(self.vllm_config):
+        with (
+            set_current_vllm_config(self.vllm_config),
+            quiet_recoverable_cuda_oom_warnings(),
+        ):
             self.model_runner.load_model(
                 load_dummy_weights=load_dummy_weights,
                 weights_allocation_context=weights_allocation_context(),
@@ -808,7 +812,11 @@ class Worker(WorkerBase):
             if is_checkpoint_format
             else nullcontext()
         )
-        with kv_cache_loan, set_current_vllm_config(self.vllm_config):
+        with (
+            kv_cache_loan,
+            set_current_vllm_config(self.vllm_config),
+            quiet_recoverable_cuda_oom_warnings(),
+        ):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
