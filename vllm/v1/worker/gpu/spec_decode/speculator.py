@@ -13,6 +13,7 @@ import torch.nn as nn
 from vllm.compilation.wrapper import remove_bytecode_hooks
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config import replace as replace_config
+from vllm.config.cache import KV_CACHE_DTYPE_RECIPES
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
@@ -408,7 +409,16 @@ class DraftModelSpeculator(BaseSpeculator):
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self.speculative_config, src)) is not None:
                 sub_config = copy.copy(getattr(config, config_name))
-                setattr(sub_config, dst, value)
+                if config_name == "cache_config" and dst == "cache_dtype":
+                    recipe = KV_CACHE_DTYPE_RECIPES.get(value)
+                    if recipe is not None:
+                        sub_config.cache_dtype, swa_dtype = recipe
+                    else:
+                        sub_config.cache_dtype, swa_dtype = value, None
+                    if hasattr(sub_config, "sliding_window_cache_dtype"):
+                        sub_config.sliding_window_cache_dtype = swa_dtype
+                else:
+                    setattr(sub_config, dst, value)
                 setattr(config, config_name, sub_config)
         return config
 

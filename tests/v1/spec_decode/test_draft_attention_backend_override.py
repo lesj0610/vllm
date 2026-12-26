@@ -144,3 +144,60 @@ def test_draft_attn_builders_get_overrides_and_keep_resolved_cache_state():
     assert used.cache_config.kv_cache_layout == "HND"
     assert cfg.attention_config.backend == "FLASHINFER"
     assert cfg.cache_config.cache_dtype == "nvfp4"
+
+
+def test_draft_attn_builders_clear_target_sliding_window_cache_dtype():
+    cache_config = CacheConfig(cache_dtype="nvfp4_4over6_swa_fp8")
+    cache_config.kv_cache_layout = "LBNHC"
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(backend="FLASHINFER"),
+        kernel_config=_KernelConfig(),
+        cache_config=cache_config,
+        speculative_config=_SpeculativeConfig(
+            attention_backend="FLASH_ATTN", kv_cache_dtype="auto"
+        ),
+    )
+    speculator = object.__new__(DFlashSpeculator)
+    speculator.vllm_config = cfg
+    speculator.speculative_config = cfg.speculative_config
+    speculator.requires_non_causal = True
+    speculator.dtype = torch.bfloat16
+
+    used = speculator.attn_vllm_config
+
+    assert used.attention_config.backend == "FLASH_ATTN"
+    assert used.attention_config.use_non_causal is True
+    assert used.cache_config.cache_dtype == "auto"
+    assert used.cache_config.sliding_window_cache_dtype is None
+    assert used.cache_config.kv_cache_layout == "LBNHC"
+    assert cfg.cache_config is cache_config
+    assert cache_config.cache_dtype == "nvfp4_4over6"
+    assert cache_config.sliding_window_cache_dtype == "fp8"
+
+
+def test_draft_attn_builders_expand_kv_cache_dtype_recipe():
+    cache_config = CacheConfig(cache_dtype="auto")
+    cache_config.kv_cache_layout = "LBNHC"
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(backend="FLASHINFER"),
+        kernel_config=_KernelConfig(),
+        cache_config=cache_config,
+        speculative_config=_SpeculativeConfig(
+            attention_backend="FLASHINFER",
+            kv_cache_dtype="nvfp4_4over6_swa_fp8",
+        ),
+    )
+    speculator = object.__new__(DFlashSpeculator)
+    speculator.vllm_config = cfg
+    speculator.speculative_config = cfg.speculative_config
+    speculator.requires_non_causal = True
+    speculator.dtype = torch.bfloat16
+
+    used = speculator.attn_vllm_config
+
+    assert used.cache_config.cache_dtype == "nvfp4_4over6"
+    assert used.cache_config.sliding_window_cache_dtype == "fp8"
+    assert used.cache_config.kv_cache_layout == "LBNHC"
+    assert cfg.cache_config is cache_config
+    assert cache_config.cache_dtype == "auto"
+    assert cache_config.sliding_window_cache_dtype is None
