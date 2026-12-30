@@ -34,6 +34,7 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cutlass_fused_moe,
     has_flashinfer_cutlass_fused_moe,
+    has_flashinfer_nvfp4_sm80_moe,
 )
 
 if TYPE_CHECKING:
@@ -249,12 +250,9 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         p = current_platform
         return (
             p.is_cuda()
-            and (
-                p.is_device_capability(90)
-                or p.is_device_capability_family(100)
-                # SM110 excluded: flashinfer-ai/flashinfer#3134
-                or p.is_device_capability_family(120)
-            )
+            and p.has_device_capability(80)
+            # SM110 excluded: flashinfer-ai/flashinfer#3134
+            and not p.is_device_capability_family(110)
             and has_flashinfer_cutlass_fused_moe()
         )
 
@@ -269,6 +267,11 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
     ) -> bool:
         p = current_platform
         scheme = (weight_key, activation_key)
+        if not p.has_device_capability(100) and scheme == (
+            kNvfp4Static,
+            kNvfp4Dynamic,
+        ):
+            return has_flashinfer_nvfp4_sm80_moe()
         # The following are supported by FlashInferExperts:
         return (
             # unquantized and fp8 static per-tensor on 9.0+
@@ -420,14 +423,20 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             assert self.w1_scale is not None and self.w2_scale is not None, (
                 "w1_scale and w2_scale must not be None for FlashInferExperts"
             )
+            # Below SM100 the weight scales are packed (prepare_sm80_nvfp4_weights); the
+            # SM100 kernels read them as int32.
+            w1_scale, w2_scale = (
+                s.view(torch.int32) if s.dtype == torch.float8_e4m3fn else s
+                for s in (self.w1_scale, self.w2_scale)
+            )
             # Flashinfer CUTLASS kernel takes scalar global scales,
             # min because inv_scale.
             quant_scales = [
                 self.a1_gscale,
-                self.w1_scale.view(torch.int32),
+                w1_scale,
                 self.g1_alphas,
                 self.a2_gscale,
-                self.w2_scale.view(torch.int32),
+                w2_scale,
                 self.g2_alphas,
             ]
             # FlashInfer API requires weight to be long for nvfp4

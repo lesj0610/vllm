@@ -30,7 +30,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_nvfp4,
+    flashinfer_nvfp4_4over6_from_env,
     has_flashinfer_cutedsl_moe_nvfp4,
+    has_flashinfer_nvfp4_sm80_moe,
 )
 
 logger = init_logger(__name__)
@@ -44,6 +46,14 @@ def _one_sm_count(res) -> int:
         "Widen localized_sm_count to a list in FlashInfer before allowing this."
     )
     return counts[0]
+
+
+def _below_sm100() -> bool:
+    """From SM80 to SM90, FlashInfer runs the layer on its SM80 kernels."""
+    p = current_platform
+    return (
+        p.is_cuda() and p.has_device_capability(80) and not p.has_device_capability(100)
+    )
 
 
 class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
@@ -150,8 +160,32 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         p = current_platform
         return (
             p.is_cuda()
-            and p.is_device_capability_family(100)
+            and (
+                p.is_device_capability_family(100)
+                or (_below_sm100() and has_flashinfer_nvfp4_sm80_moe())
+            )
             and has_flashinfer_cutedsl_moe_nvfp4()
+        )
+
+    @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if (
+            _below_sm100()
+            and activation_key == kNvfp4Dynamic
+            and flashinfer_nvfp4_4over6_from_env()
+        ):
+            # The SM80 kernels apply 4over6 to per-token activations only.
+            return False, (
+                "FLASHINFER_NVFP4_4OVER6 needs per-token NVFP4 activations below SM100"
+            )
+        return mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
         )
 
     @staticmethod
