@@ -1560,6 +1560,11 @@ class SparseAttnIndexer(CustomOp):
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]
+        if self.logits_dtype != torch.float32 and has_sm8x_indexer_logits():
+            raise ValueError(
+                "The SM8x sparse indexer scorers only produce float32 logits; set "
+                "`indexer_logits_dtype` to 'auto' or 'float32'."
+            )
         self._parallel_config = parallel_config
         group_config = parallel_config.for_group(
             getattr(k_cache, "parallel_group", None)
