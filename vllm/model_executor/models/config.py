@@ -2365,9 +2365,16 @@ class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
 
-        # Use the checked-in MoE tactic tables unless the user asked for autotuning.
+        # Use the checked-in MoE tactic tables unless the user asked for
+        # autotuning. SM8x keeps the runtime default.
         kernel_config = vllm_config.kernel_config
-        if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
+        is_sm8x = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(80)
+        )
+        if not is_sm8x and config_utils.is_runtime_default(
+            kernel_config.enable_flashinfer_autotune
+        ):
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
                 "Mistral5: FlashInfer autotuning disabled (pinned MoE tactics)."

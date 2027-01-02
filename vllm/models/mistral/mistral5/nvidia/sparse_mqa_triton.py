@@ -21,6 +21,8 @@ import torch
 
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
+    dequantize_e4m3fn_u8,
+    use_soft_fp8,
 )
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
@@ -140,6 +142,7 @@ def _compute_fp8_tile(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    SOFT_FP8: tl.constexpr,
 ) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
     """Direct FP8 `fp8_ds_mla` sparse MQA loop.
 
@@ -186,12 +189,18 @@ def _compute_fp8_tile(
             kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
             mask=mask_kv[None, :],
             other=0.0,
-        ).to(q0.dtype)
+        )
+        if SOFT_FP8:
+            k0 = dequantize_e4m3fn_u8(k0)
+        k0 = k0.to(q0.dtype)
         k1 = tl.load(
             kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
             mask=mask_kv[None, :],
             other=0.0,
-        ).to(q0.dtype)
+        )
+        if SOFT_FP8:
+            k1 = dequantize_e4m3fn_u8(k1)
+        k1 = k1.to(q0.dtype)
         qk = (tl.dot(q0, k0) * sk0[None, :] + tl.dot(q1, k1) * sk1[None, :]) * (
             sm_scale_log2
         )
@@ -203,12 +212,18 @@ def _compute_fp8_tile(
             kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
             mask=mask_kv[:, None],
             other=0.0,
-        ).to(q0.dtype)
+        )
+        if SOFT_FP8:
+            v0 = dequantize_e4m3fn_u8(v0)
+        v0 = v0.to(q0.dtype)
         v1 = tl.load(
             kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
             mask=mask_kv[:, None],
             other=0.0,
-        ).to(q0.dtype)
+        )
+        if SOFT_FP8:
+            v1 = dequantize_e4m3fn_u8(v1)
+        v1 = v1.to(q0.dtype)
         acc0 = acc0 * re_scale[:, None] + tl.dot((p * sv0[None, :]).to(q0.dtype), v0)
         acc1 = acc1 * re_scale[:, None] + tl.dot((p * sv1[None, :]).to(q0.dtype), v1)
 
@@ -421,6 +436,7 @@ def _sparse_mqa_fp8_final_kernel(
     GROUP_SIZE: tl.constexpr,
     HAS_TOPK_LENGTH: tl.constexpr,
     LOGE2_VAL: tl.constexpr,
+    SOFT_FP8: tl.constexpr,
 ) -> None:
     cur_q = tl.program_id(0).to(tl.int64)
     cur_head_group = tl.program_id(1)
@@ -450,6 +466,7 @@ def _sparse_mqa_fp8_final_kernel(
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         GROUP_SIZE=GROUP_SIZE,
+        SOFT_FP8=SOFT_FP8,
     )
 
     has_valid = e_sum > 0.0
@@ -515,6 +532,7 @@ def _sparse_mqa_fp8_split_kernel(
     GROUP_SIZE: tl.constexpr,
     HAS_TOPK_LENGTH: tl.constexpr,
     LOGE2_VAL: tl.constexpr,
+    SOFT_FP8: tl.constexpr,
 ) -> None:
     cur_q = tl.program_id(0).to(tl.int64)
     cur_head_group = tl.program_id(1)
@@ -550,6 +568,7 @@ def _sparse_mqa_fp8_split_kernel(
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         GROUP_SIZE=GROUP_SIZE,
+        SOFT_FP8=SOFT_FP8,
     )
 
     has_valid = e_sum > 0.0
@@ -685,6 +704,7 @@ def _gather_mqa_fp8_rows_kernel(
     out_ptr: tl.tensor,
     out_row_stride: tl.tensor,
     GROUP_SIZE: tl.constexpr,
+    SOFT_FP8: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     if row >= num_rows:
@@ -705,7 +725,10 @@ def _gather_mqa_fp8_rows_kernel(
             kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
             mask=valid,
             other=0.0,
-        ).to(tl.float32)
+        )
+        if SOFT_FP8:
+            vals = dequantize_e4m3fn_u8(vals)
+        vals = vals.to(tl.float32)
         tl.store(
             dst_base + g * GROUP_SIZE + cols,
             (vals * scale).to(tl.bfloat16),
@@ -750,6 +773,7 @@ def _run_sparse_mqa(
     num_splits: int | None,
     *,
     is_fp8: bool,
+    soft_fp8: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert attn_sink is None, (
         f"Triton sparse MQA does not support attn_sink, got {tuple(attn_sink.shape)}"
@@ -780,6 +804,7 @@ def _run_sparse_mqa(
             f"{tuple(topk_length.shape)} and strides {topk_length.stride()}"
         )
     if is_fp8:
+        soft_fp8 = use_soft_fp8(soft_fp8)
         assert kv.dtype == torch.uint8 and kv.shape[2] == FP8_ROW_BYTES, (
             f"Expected uint8 FP8 KV rows of {FP8_ROW_BYTES} bytes, got {kv.dtype} "
             f"{tuple(kv.shape)}"
@@ -828,7 +853,7 @@ def _run_sparse_mqa(
         if is_fp8:
             _sparse_mqa_fp8_final_kernel[grid](
                 q,
-                kv.view(torch.float8_e4m3fn),
+                kv if soft_fp8 else kv.view(torch.float8_e4m3fn),
                 kv,
                 indices,
                 topk_len_arg,
@@ -852,6 +877,7 @@ def _run_sparse_mqa(
                 GROUP_SIZE=_GROUP_SIZE,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
+                SOFT_FP8=soft_fp8,
                 num_warps=num_warps,
                 num_stages=2,
             )
@@ -895,7 +921,7 @@ def _run_sparse_mqa(
     if is_fp8:
         _sparse_mqa_fp8_split_kernel[split_grid](
             q,
-            kv.view(torch.float8_e4m3fn),
+            kv if soft_fp8 else kv.view(torch.float8_e4m3fn),
             kv,
             indices,
             topk_len_arg,
@@ -922,6 +948,7 @@ def _run_sparse_mqa(
             GROUP_SIZE=_GROUP_SIZE,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
+            SOFT_FP8=soft_fp8,
             num_warps=num_warps,
             num_stages=2,
         )
@@ -1018,8 +1045,11 @@ def triton_sparse_mqa_fp8_fwd(
     topk_length: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
+    soft_fp8: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Triton FP8 (`fp8_ds_mla`) sparse MQA attention (528-byte rows)."""
+    """Triton FP8 (`fp8_ds_mla`) sparse MQA attention (528-byte rows).
+
+    `soft_fp8` forces the integer e4m3fn conversion (see `use_soft_fp8`)."""
     return _run_sparse_mqa(
         q,
         kv,
@@ -1030,6 +1060,7 @@ def triton_sparse_mqa_fp8_fwd(
         out,
         num_splits,
         is_fp8=True,
+        soft_fp8=soft_fp8,
     )
 
 
@@ -1037,9 +1068,12 @@ def triton_sparse_mqa_fp8_gather_bf16(
     kv: torch.Tensor,
     rows: torch.Tensor,
     out: torch.Tensor | None = None,
+    soft_fp8: bool | None = None,
 ) -> torch.Tensor:
     """Dequantize selected 528-byte FP8 sparse MQA rows into BF16 `[K | V]`
-    rows, writing zeros for row indices outside `[0, kv.shape[0])`."""
+    rows, writing zeros for row indices outside `[0, kv.shape[0])`.
+
+    `soft_fp8` forces the integer e4m3fn conversion (see `use_soft_fp8`)."""
     assert kv.ndim == 3 and kv.shape[1] == 1 and kv.shape[2] == FP8_ROW_BYTES, (
         f"Expected kv shape (S_kv, 1, {FP8_ROW_BYTES}), got {tuple(kv.shape)}"
     )
@@ -1067,8 +1101,9 @@ def triton_sparse_mqa_fp8_gather_bf16(
         )
     if num_rows == 0:
         return out
+    soft_fp8 = use_soft_fp8(soft_fp8)
     _gather_mqa_fp8_rows_kernel[(num_rows,)](
-        kv.view(torch.float8_e4m3fn),
+        kv if soft_fp8 else kv.view(torch.float8_e4m3fn),
         kv,
         kv.stride(0),
         kv.shape[0],
@@ -1077,6 +1112,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
         out,
         out.stride(0),
         GROUP_SIZE=_GROUP_SIZE,
+        SOFT_FP8=soft_fp8,
         num_warps=2,
     )
     return out

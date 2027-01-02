@@ -361,6 +361,8 @@ def test_mistral5_indexer_head_padding_follows_scoring_deep_gemm(
     from vllm.utils import deep_gemm
 
     monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
+    # SM8x pads for its own scorer before DeepGEMM is considered.
+    monkeypatch.setattr(indexer, "has_sm8x_indexer_logits", lambda: False)
     monkeypatch.setattr(
         indexer, "current_platform", SimpleNamespace(is_cuda=lambda: True)
     )
@@ -985,6 +987,63 @@ def test_mistral5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.Monke
     hopper = _make_vllm_config(None)
     models_config.Mistral5ForCausalLMConfig.verify_and_update_config(hopper)
     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
+
+
+def test_mistral5_flashinfer_autotune_default_kept_only_on_sm8x(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SM8x keeps the runtime-default FlashInfer autotune setting; every other
+    device turns it off unless the user set it."""
+    from vllm.config.kernel import KernelConfig
+    from vllm.config.utils import is_runtime_default
+    from vllm.model_executor.models import config as models_config
+
+    def _make_vllm_config(enable_flashinfer_autotune=None):
+        kernel_cfg = (
+            KernelConfig()
+            if enable_flashinfer_autotune is None
+            else KernelConfig(enable_flashinfer_autotune=enable_flashinfer_autotune)
+        )
+        return SimpleNamespace(
+            model_config=None,
+            quant_config=None,
+            cache_config=SimpleNamespace(
+                cache_dtype="auto", user_specified_block_size=False, block_size=16
+            ),
+            kernel_config=kernel_cfg,
+            compilation_config=SimpleNamespace(_attention_ops=[], splitting_ops=[]),
+        )
+
+    monkeypatch.setattr(
+        models_config.HybridAttentionMambaModelConfig,
+        "verify_and_update_config",
+        staticmethod(lambda _cfg: None),
+    )
+    for cuda, family, keeps_default in (
+        (True, 80, True),
+        (True, 90, False),
+        (True, 100, False),
+        (True, 120, False),
+        (False, None, False),
+    ):
+        monkeypatch.setattr(
+            models_config.current_platform, "is_cuda", lambda cuda=cuda: cuda
+        )
+        monkeypatch.setattr(
+            models_config.current_platform,
+            "is_device_capability_family",
+            lambda capability, family=family: capability == family,
+        )
+        default = _make_vllm_config()
+        models_config.Mistral5ForCausalLMConfig.verify_and_update_config(default)
+        autotune = default.kernel_config.enable_flashinfer_autotune
+        assert is_runtime_default(autotune) == keeps_default
+        assert keeps_default or autotune is False
+
+        for requested in (True, False):
+            explicit = _make_vllm_config(requested)
+            models_config.Mistral5ForCausalLMConfig.verify_and_update_config(explicit)
+            assert explicit.kernel_config.enable_flashinfer_autotune is requested
 
 
 def test_mistral5_humming_clamped_relu2_activation():

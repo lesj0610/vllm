@@ -721,6 +721,54 @@ def transform_sf_into_required_layout(*args, **kwargs):
 
 
 @functools.cache
+def _import_sm8x_indexer_logits() -> Callable[..., Any] | None:
+    """FlashInfer's `dsa_indexer_logits` if it carries the SM8x backend."""
+    try:
+        import flashinfer.experimental.sm80_dsa_indexer  # noqa: F401
+        from flashinfer.dsa_indexer import dsa_indexer_logits
+    except ImportError as e:
+        logger.warning("FlashInfer's SM8x DSA indexer scorers are unavailable: %s", e)
+        return None
+    return dsa_indexer_logits
+
+
+def _sm8x_indexer_logits_impl() -> Callable[..., Any] | None:
+    """The SM8x scorers for the sparse indexer's MQA logits, or None elsewhere.
+
+    DeepGEMM's `fp8_fp4_(paged_)mqa_logits` are SM90+ only; on SM8x (Ampere,
+    Ada) FlashInfer's FP8 eight-head scorers behind `backend="sm80"` take over,
+    independent of DeepGEMM. Only the import is cached, so the answer always
+    follows `current_platform`.
+    """
+    if not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(80)
+    ):
+        return None
+    return _import_sm8x_indexer_logits()
+
+
+def has_sm8x_indexer_logits() -> bool:
+    """Whether FlashInfer's SM8x scorers serve the sparse indexer's MQA logits."""
+    return _sm8x_indexer_logits_impl() is not None
+
+
+def _check_sm8x_mqa_inputs(
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    logits_dtype: torch.dtype,
+    indices: torch.Tensor | None = None,
+) -> None:
+    if q[1] is not None or q[0].dtype != torch.float8_e4m3fn:
+        raise NotImplementedError(
+            "SM8x indexer logits take FP8 (e4m3) Q with its scale folded into "
+            "`weights`; MXFP4 Q is not supported"
+        )
+    if logits_dtype != torch.float32 or indices is not None:
+        raise NotImplementedError(
+            "SM8x indexer logits are fp32 and take no varlen `indices`"
+        )
+
+
+@functools.cache
 def mqa_logits_use_mx_scales() -> bool:
     """Whether the MQA logits kernels take only MX-scaled inputs.
 
@@ -806,6 +854,18 @@ def fp8_fp4_mqa_logits(
         zero, and the tail is not cleaned.
 
     """
+    if (sm8x_logits := _sm8x_indexer_logits_impl()) is not None:
+        _check_sm8x_mqa_inputs(q, logits_dtype)
+        return sm8x_logits(
+            q[0],
+            kv[0],
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            max_row_keys=max_seqlen_k,
+            backend="sm80",
+            k_scale=kv[1],
+        )[0]
     _lazy_init()
     if _fp8_fp4_mqa_logits_impl is None:
         return _missing()
@@ -917,6 +977,19 @@ def fp8_fp4_paged_mqa_logits(
         row's context length are not cleaned.
 
     """
+    if (sm8x_logits := _sm8x_indexer_logits_impl()) is not None:
+        _check_sm8x_mqa_inputs(q, logits_dtype, indices)
+        return sm8x_logits(
+            q[0],
+            kv_cache,
+            weights,
+            None,
+            None,
+            max_row_keys=max_model_len,
+            backend="sm80",
+            block_table=block_tables,
+            context_lens=context_lens,
+        )[0]
     _lazy_init()
     if _fp8_fp4_paged_mqa_logits_impl is None:
         return _missing()
@@ -1236,6 +1309,7 @@ __all__ = [
     "fp8_m_grouped_gemm_nt_masked",
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
+    "has_sm8x_indexer_logits",
     "get_paged_mqa_logits_metadata",
     "mqa_logits_mx_inputs",
     "mqa_logits_use_mx_scales",
