@@ -354,6 +354,35 @@ def test_mistral5_dsa_sharing_pattern_and_packed_block_size():
     assert bs_shared > bs_all_full
 
 
+def test_mistral5_indexer_head_padding_follows_scoring_deep_gemm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.models.mistral.mistral5.nvidia import indexer
+    from vllm.utils import deep_gemm
+
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
+    # SM8x pads for its own scorer before DeepGEMM is considered.
+    monkeypatch.setattr(indexer, "has_sm8x_indexer_logits", lambda: False)
+    monkeypatch.setattr(
+        indexer, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: True)
+
+    assert indexer._padded_indexer_num_heads(8) == 32
+    assert indexer._padded_indexer_num_heads(24) == 32
+    assert indexer._padded_indexer_num_heads(48) == 64
+    assert indexer._padded_indexer_num_heads(64) == 64
+
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: False)
+    assert indexer._padded_indexer_num_heads(24) == 24
+
+    monkeypatch.setattr(
+        indexer, "current_platform", SimpleNamespace(is_cuda=lambda: False)
+    )
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: True)
+    assert indexer._padded_indexer_num_heads(24) == 24
+
+
 def test_mistral5_interleaved_is_moe_layer():
     # Interleaved pattern: block 0 dense, block 1 none, block 2 moe,
     # block 3 none, block 4 none, block 5 moe.
@@ -500,6 +529,39 @@ def test_mistral5_kv_connector_and_ar_wide_geometry():
             _, cs, th = pick_geometry(hidden_size, num_tokens)
             assert cs in (1, 2, 4, 8)
             assert 32 <= th <= 1024 and th % 32 == 0
+
+
+def test_mistral5_fused_ar_wide_residual_needs_symmetric_memory(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TP ranks without a shared symmetric-memory fabric (e.g. multi-node over
+    RoCE) keep the unfused path instead of rendezvousing across nodes."""
+    from vllm.distributed.device_communicators.nvlink_fabric import (
+        SymmetricMemoryTopology,
+    )
+    from vllm.models.mistral.mistral5.nvidia import all_reduce_wide_residual as fused
+
+    group = SimpleNamespace(world_size=4, device_group=object(), cpu_group=object())
+    monkeypatch.setattr(fused, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(fused, "get_tp_group", lambda: group)
+    monkeypatch.setattr(fused, "get_dcp_world_size_and_rank", lambda: (1, 0))
+    monkeypatch.setattr(
+        fused, "is_fused_allreduce_wide_residual_enabled", lambda *a, **k: True
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    classified = []
+
+    def topology(cpu_group):
+        classified.append(cpu_group)
+        return SymmetricMemoryTopology.UNSUPPORTED
+
+    monkeypatch.setattr(fused, "get_symmetric_memory_topology", topology)
+    monkeypatch.setattr(fused, "_WORKSPACE_CACHE", {})
+
+    assert fused._get_or_create_workspace(5632, 3) is None
+    # Later steps reuse the decision without another collective.
+    assert fused._get_or_create_workspace(5632, 3) is None
+    assert classified == [group.cpu_group]
 
 
 # Model-variant coverage: behavior that differs between Mistral 5 nano and flash, and
@@ -762,6 +824,23 @@ def test_mistral5_moe_tactics_are_shared_by_board_variants(
         assert (tactics.load_tactics(name) is not None) == ("B300" in device_name)
 
 
+def test_moe_tactic_tables_leave_out_hanging_tactics():
+    """In FlashInfer < 0.7.8 their FC1 can wait forever (flashinfer#10950)."""
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_tactics as tactics,
+    )
+
+    hanging = [
+        (path.name, bucket)
+        for path in tactics.CONFIGS_DIR.glob("*.json")
+        for bucket, (route_tile, (_, cluster, _), _, k_steps, _) in (
+            tactics.load_tactics(path.name).items()
+        )
+        if route_tile == 16 and cluster == (2, 1) and k_steps[0] == 4
+    ]
+    assert not hanging
+
+
 @pytest.mark.parametrize("max_seq_len", [335872, 1048576])
 def test_mistral5_max_position_embeddings_from_max_seq_len(max_seq_len: int):
     """Real Mistral 5 params.json has `max_seq_len` but no `max_position_embeddings`;
@@ -908,6 +987,63 @@ def test_mistral5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.Monke
     hopper = _make_vllm_config(None)
     models_config.Mistral5ForCausalLMConfig.verify_and_update_config(hopper)
     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
+
+
+def test_mistral5_flashinfer_autotune_default_kept_only_on_sm8x(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SM8x keeps the runtime-default FlashInfer autotune setting; every other
+    device turns it off unless the user set it."""
+    from vllm.config.kernel import KernelConfig
+    from vllm.config.utils import is_runtime_default
+    from vllm.model_executor.models import config as models_config
+
+    def _make_vllm_config(enable_flashinfer_autotune=None):
+        kernel_cfg = (
+            KernelConfig()
+            if enable_flashinfer_autotune is None
+            else KernelConfig(enable_flashinfer_autotune=enable_flashinfer_autotune)
+        )
+        return SimpleNamespace(
+            model_config=None,
+            quant_config=None,
+            cache_config=SimpleNamespace(
+                cache_dtype="auto", user_specified_block_size=False, block_size=16
+            ),
+            kernel_config=kernel_cfg,
+            compilation_config=SimpleNamespace(_attention_ops=[], splitting_ops=[]),
+        )
+
+    monkeypatch.setattr(
+        models_config.HybridAttentionMambaModelConfig,
+        "verify_and_update_config",
+        staticmethod(lambda _cfg: None),
+    )
+    for cuda, family, keeps_default in (
+        (True, 80, True),
+        (True, 90, False),
+        (True, 100, False),
+        (True, 120, False),
+        (False, None, False),
+    ):
+        monkeypatch.setattr(
+            models_config.current_platform, "is_cuda", lambda cuda=cuda: cuda
+        )
+        monkeypatch.setattr(
+            models_config.current_platform,
+            "is_device_capability_family",
+            lambda capability, family=family: capability == family,
+        )
+        default = _make_vllm_config()
+        models_config.Mistral5ForCausalLMConfig.verify_and_update_config(default)
+        autotune = default.kernel_config.enable_flashinfer_autotune
+        assert is_runtime_default(autotune) == keeps_default
+        assert keeps_default or autotune is False
+
+        for requested in (True, False):
+            explicit = _make_vllm_config(requested)
+            models_config.Mistral5ForCausalLMConfig.verify_and_update_config(explicit)
+            assert explicit.kernel_config.enable_flashinfer_autotune is requested
 
 
 def test_mistral5_humming_clamped_relu2_activation():
