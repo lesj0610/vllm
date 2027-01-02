@@ -989,11 +989,11 @@ def test_mistral5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.Monke
     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
 
 
-def test_mistral5_flashinfer_autotune_default_only_disabled_on_sm100(
+def test_mistral5_flashinfer_autotune_default_kept_only_on_sm8x(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Only SM100 has checked-in CuTe-DSL MoE tactic tables, so other GPUs
-    keep the runtime-default FlashInfer autotune setting."""
+    """SM8x keeps the runtime-default FlashInfer autotune setting; every other
+    device turns it off unless the user set it."""
     from vllm.config.kernel import KernelConfig
     from vllm.config.utils import is_runtime_default
     from vllm.model_executor.models import config as models_config
@@ -1019,35 +1019,31 @@ def test_mistral5_flashinfer_autotune_default_only_disabled_on_sm100(
         "verify_and_update_config",
         staticmethod(lambda _cfg: None),
     )
-    monkeypatch.setattr(models_config.current_platform, "is_cuda", lambda: True)
+    for cuda, family, keeps_default in (
+        (True, 80, True),
+        (True, 90, False),
+        (True, 100, False),
+        (True, 120, False),
+        (False, None, False),
+    ):
+        monkeypatch.setattr(
+            models_config.current_platform, "is_cuda", lambda cuda=cuda: cuda
+        )
+        monkeypatch.setattr(
+            models_config.current_platform,
+            "is_device_capability_family",
+            lambda capability, family=family: capability == family,
+        )
+        default = _make_vllm_config()
+        models_config.Mistral5ForCausalLMConfig.verify_and_update_config(default)
+        autotune = default.kernel_config.enable_flashinfer_autotune
+        assert is_runtime_default(autotune) == keeps_default
+        assert keeps_default or autotune is False
 
-    monkeypatch.setattr(
-        models_config.current_platform,
-        "is_device_capability_family",
-        lambda fam: fam == 100,
-    )
-    sm100_default = _make_vllm_config()
-    models_config.Mistral5ForCausalLMConfig.verify_and_update_config(sm100_default)
-    assert sm100_default.kernel_config.enable_flashinfer_autotune is False
-
-    sm100_explicit = _make_vllm_config(True)
-    models_config.Mistral5ForCausalLMConfig.verify_and_update_config(sm100_explicit)
-    assert sm100_explicit.kernel_config.enable_flashinfer_autotune is True
-
-    monkeypatch.setattr(
-        models_config.current_platform,
-        "is_device_capability_family",
-        lambda _fam: False,
-    )
-    non_sm100_default = _make_vllm_config()
-    models_config.Mistral5ForCausalLMConfig.verify_and_update_config(non_sm100_default)
-    assert is_runtime_default(
-        non_sm100_default.kernel_config.enable_flashinfer_autotune
-    )
-
-    non_sm100_explicit = _make_vllm_config(False)
-    models_config.Mistral5ForCausalLMConfig.verify_and_update_config(non_sm100_explicit)
-    assert non_sm100_explicit.kernel_config.enable_flashinfer_autotune is False
+        for requested in (True, False):
+            explicit = _make_vllm_config(requested)
+            models_config.Mistral5ForCausalLMConfig.verify_and_update_config(explicit)
+            assert explicit.kernel_config.enable_flashinfer_autotune is requested
 
 
 def test_mistral5_humming_clamped_relu2_activation():
