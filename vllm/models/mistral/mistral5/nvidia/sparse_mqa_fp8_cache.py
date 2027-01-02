@@ -79,6 +79,7 @@ def _write_fp8_rows_kernel(
     GROUP: tl.constexpr,
     ROW_BYTES: tl.constexpr,
     SOFT_FP8: tl.constexpr,
+    AMAX_CAP: tl.constexpr,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
@@ -99,6 +100,8 @@ def _write_fp8_rows_kernel(
         for group in tl.static_range(HEAD_SIZE // GROUP):
             x = tl.load(src + group * GROUP + cols).to(tl.float32)
             amax = tl.maximum(tl.max(tl.abs(x), axis=0), amax_floor.to(tl.float32))
+            if AMAX_CAP is not None:
+                amax = tl.minimum(amax, AMAX_CAP)
             scale = amax / 448.0
             tl.static_assert(scale.dtype == tl.float32)
             scale = ((scale.to(tl.uint32, bitcast=True) + 0x7FFFFF) & 0x7F800000).to(
@@ -122,10 +125,15 @@ def write_fp8_rows(
     *,
     scale_floor: float = 0.0,
     soft_fp8: bool | None = None,
+    amax_cap: float | None = None,
 ) -> None:
     """Quantize `key` and `value` ([tokens, 256], 16-bit) into 528-byte rows.
 
-    `soft_fp8` forces the integer conversion (see `use_soft_fp8`)."""
+    `soft_fp8` forces the integer conversion (see `use_soft_fp8`). With
+    `amax_cap`, a group's absolute maximum is capped there before its scale is
+    taken, so the scale stays at or below `amax_cap / 448` rounded up to a power
+    of two and larger values saturate to the +-448 codes. Without it the kernel
+    is unchanged."""
     if not torch.compiler.is_compiling():
         assert math.isfinite(scale_floor) and scale_floor >= 0.0, (
             f"Expected finite non-negative scale_floor, got {scale_floor!r}"
@@ -161,5 +169,6 @@ def write_fp8_rows(
         GROUP=_GROUP,
         ROW_BYTES=FP8_ROW_BYTES,
         SOFT_FP8=use_soft_fp8(soft_fp8),
+        AMAX_CAP=amax_cap,
         num_warps=1,
     )
