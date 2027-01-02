@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.utils.deep_gemm as deep_gemm
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -30,11 +31,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import (
-    has_sm8x_indexer_logits,
-    is_deep_gemm_supported,
-    mqa_logits_use_mx_scales,
-)
+from vllm.utils.deep_gemm import has_sm8x_indexer_logits, mqa_logits_use_mx_scales
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -98,7 +95,7 @@ def _padded_indexer_num_heads(num_heads: int) -> int:
             )
         # Zero Q and zero weights make a padded head score exactly zero.
         return _SM8X_INDEXER_NUM_HEADS
-    if not is_deep_gemm_supported():
+    if not (current_platform.is_cuda() and deep_gemm.has_deep_gemm()):
         return num_heads
     return next(
         (h for h in sorted(_DEEP_GEMM_MQA_LOGITS_NUM_HEADS) if h >= num_heads),
