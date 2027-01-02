@@ -152,10 +152,11 @@ class EncoderCudaGraphManager:
                 )
 
             if user_max_vision_items > 0:
-                # User provided max_vision_items only; adjust auto-inferred
-                # budgets so min(budgets) >= max_batch_size.
-                self.max_batch_size = user_max_vision_items
-                effective_min = max(min_budget, user_max_vision_items)
+                # User provided max_vision_items only; cap it at the largest
+                # budget and adjust auto-inferred budgets so min(budgets) >=
+                # max_batch_size.
+                self.max_batch_size = min(user_max_vision_items, max_budget)
+                effective_min = max(min_budget, self.max_batch_size)
                 self.token_budgets = self._generate_budgets(
                     effective_min,
                     max_budget,
@@ -328,11 +329,15 @@ class EncoderCudaGraphManager:
         self._shared_input_keys.clear()
 
     def capture(self, graph_pool: Any):
-        """Capture CUDA graphs for every configured path and token budget."""
+        """Capture CUDA graphs for every configured path and token budget.
+
+        The caller must enter a non-default stream on the target device.
+        """
         if not self.config.modalities:
             logger.info("Encoder CUDA graph capture skipped: no supported modalities.")
             return
 
+        self.clear()
         self.graph_pool = graph_pool
 
         num_graphs = self.get_num_graphs_to_capture()
@@ -345,16 +350,20 @@ class EncoderCudaGraphManager:
                 num_graphs,
             )
 
-        for path, budgets in self.path_token_budgets.items():
-            for token_budget in sorted(budgets, reverse=True):
-                if token_budget == 0:
-                    continue
-                for axis_keys in itertools.product(*self._capture_axes):
-                    self._capture_budget_graph(
-                        token_budget,
-                        path=path,
-                        axis_keys=axis_keys,
-                    )
+        try:
+            for path, budgets in self.path_token_budgets.items():
+                for token_budget in sorted(budgets, reverse=True):
+                    if token_budget == 0:
+                        continue
+                    for axis_keys in itertools.product(*self._capture_axes):
+                        self._capture_budget_graph(
+                            token_budget,
+                            path=path,
+                            axis_keys=axis_keys,
+                        )
+        except BaseException:
+            self.clear()
+            raise
 
         logger.info(
             "Encoder CUDA graph capture complete. Captured %d graphs across %d paths.",
