@@ -721,17 +721,8 @@ def transform_sf_into_required_layout(*args, **kwargs):
 
 
 @functools.cache
-def _sm8x_indexer_logits_impl() -> Callable[..., Any] | None:
-    """FlashInfer's `dsa_indexer_logits` when it carries the SM8x backend.
-
-    DeepGEMM's `fp8_fp4_(paged_)mqa_logits` are SM90+ only; on SM8x (Ampere,
-    Ada) the FP8 eight-head scorers behind `backend="sm80"` take over. This is
-    the only place that imports them, and independent of DeepGEMM.
-    """
-    if not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(80)
-    ):
-        return None
+def _import_sm8x_indexer_logits() -> Callable[..., Any] | None:
+    """FlashInfer's `dsa_indexer_logits` if it carries the SM8x backend."""
     try:
         import flashinfer.experimental.sm80_dsa_indexer  # noqa: F401
         from flashinfer.dsa_indexer import dsa_indexer_logits
@@ -739,6 +730,21 @@ def _sm8x_indexer_logits_impl() -> Callable[..., Any] | None:
         logger.warning("FlashInfer's SM8x DSA indexer scorers are unavailable: %s", e)
         return None
     return dsa_indexer_logits
+
+
+def _sm8x_indexer_logits_impl() -> Callable[..., Any] | None:
+    """The SM8x scorers for the sparse indexer's MQA logits, or None elsewhere.
+
+    DeepGEMM's `fp8_fp4_(paged_)mqa_logits` are SM90+ only; on SM8x (Ampere,
+    Ada) FlashInfer's FP8 eight-head scorers behind `backend="sm80"` take over,
+    independent of DeepGEMM. Only the import is cached, so the answer always
+    follows `current_platform`.
+    """
+    if not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(80)
+    ):
+        return None
+    return _import_sm8x_indexer_logits()
 
 
 def has_sm8x_indexer_logits() -> bool:

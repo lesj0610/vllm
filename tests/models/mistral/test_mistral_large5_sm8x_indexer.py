@@ -5,6 +5,7 @@
 import pytest
 
 from vllm.models.mistral.mistral5.nvidia import indexer as ml5_indexer
+from vllm.utils import deep_gemm
 from vllm.v1.attention.backends.mla import indexer as mla_indexer
 
 
@@ -12,6 +13,20 @@ from vllm.v1.attention.backends.mla import indexer as mla_indexer
 def sm8x_scorers(monkeypatch):
     monkeypatch.setattr(ml5_indexer, "has_sm8x_indexer_logits", lambda: True)
     monkeypatch.setattr(mla_indexer, "has_sm8x_indexer_logits", lambda: True)
+
+
+def test_sm8x_probe_follows_current_platform(monkeypatch):
+    monkeypatch.setattr(deep_gemm, "_import_sm8x_indexer_logits", lambda: object())
+    monkeypatch.setattr(deep_gemm.current_platform, "is_cuda", lambda: True)
+    for family in (80, 90, 120, 80):
+        monkeypatch.setattr(
+            deep_gemm.current_platform,
+            "is_device_capability_family",
+            lambda capability, device_id=0, family=family: capability == family,
+        )
+        assert deep_gemm.has_sm8x_indexer_logits() == (family == 80)
+    monkeypatch.setattr(deep_gemm.current_platform, "is_cuda", lambda: False)
+    assert not deep_gemm.has_sm8x_indexer_logits()
 
 
 @pytest.mark.parametrize("num_heads", [1, 4, 8])
